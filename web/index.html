@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>success1 · 热奶酪</title>
+<style>
+  :root { --bg:#101318; --panel:#1b202a; --ink:#e8eaed; --dim:#8b93a1; --line:#2c3340; --accent:#7aa2ff; --good:#3ec47e; --bad:#e0563a; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.45 "Segoe UI","Microsoft YaHei",sans-serif; }
+  header, main, footer { padding:12px 16px; }
+  header { display:flex; justify-content:space-between; gap:12px; align-items:center; border-bottom:1px solid var(--line); }
+  h1 { font-size:18px; margin:0; }
+  .badge { border:1px solid var(--line); border-radius:999px; padding:4px 10px; color:var(--dim); }
+  .badge.live { color:#cfe0ff; border-color:var(--accent); }
+  .badge.replay { color:#ffe7a3; border-color:#8a7040; }
+  main { display:grid; grid-template-columns:260px 1fr 240px; gap:12px; min-height:calc(100vh - 150px); }
+  section { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:12px; }
+  button, select { background:#12161d; color:var(--ink); border:1px solid var(--line); border-radius:8px; padding:8px 10px; }
+  button { cursor:pointer; }
+  button:disabled { opacity:.4; cursor:not-allowed; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; margin-top:8px; }
+  #mainView, #wristView { width:100%; background:#000; border-radius:8px; }
+  #mainView { min-height:420px; object-fit:contain; }
+  #wristView { min-height:140px; object-fit:contain; }
+  .stage { display:flex; justify-content:space-between; padding:6px 0; border-bottom:1px solid var(--line); color:var(--dim); }
+  .stage.ok { color:var(--good); } .stage.bad { color:var(--bad); }
+  footer { border-top:1px solid var(--line); color:var(--dim); }
+  details { margin-top:8px; }
+  #error { color:var(--bad); min-height:1.2em; }
+  @media (max-width:900px) { main { grid-template-columns:1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>success1 · 热奶酪</h1>
+    <div>π0.5 ＋ 几何抓取 ＋ 运动规划</div>
+  </div>
+  <div id="modeBadge" class="badge">未连接</div>
+</header>
+<main>
+  <section>
+    <div>任务</div>
+    <strong>奶酪入碗 → 碗上炉 → 开炉</strong>
+    <p>混合控制，不是模型单独完成。</p>
+    <label>初态</label>
+    <select id="initSelect" disabled>
+      <option value="0">init 0 · 冻结成功回放</option>
+    </select>
+    <p>回放固定为 r186 init0。实时执行未接入，不能改播这条视频。</p>
+    <div class="row">
+      <button id="loadBtn">加载</button>
+      <button id="startBtn" disabled>开始</button>
+      <button id="stopBtn" disabled>停止</button>
+      <button id="resetBtn" disabled>reset</button>
+    </div>
+    <p id="error"></p>
+  </section>
+  <section>
+    <video id="mainView" controls playsinline></video>
+    <img id="mainStill" alt="主相机" style="display:none;width:100%" />
+  </section>
+  <section>
+    <img id="wristView" alt="腕相机" />
+    <div id="stages"></div>
+    <div id="owner">当前执行者：—</div>
+  </section>
+</main>
+<footer>
+  <div id="result">结果：尚未开始</div>
+  <div id="timing">耗时：—</div>
+  <details>
+    <summary>详情</summary>
+    <pre id="detail"></pre>
+  </details>
+</footer>
+<script src="/app.js"></script>
+</body>
+</html>

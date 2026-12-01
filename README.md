@@ -49,6 +49,10 @@ PYTHONPATH=. python scripts/preflight_freeze.py
 
 预检只检查导入、配置和可选的权重哈希。它不是任意机器上的一键成功复现。仿真还需要本机的 MuJoCo、robosuite、rpent-libero 和那份不进 Git 的权重。
 
+## 演示
+
+`web/` 只回放这条冻结记录，角标为「回放」。实时控制未接入。启动和端口转发见 `docs/DEMO.md`。固定配置的 5 条小样本在 `docs/R187_REPORT.md`，与成功标签分开提交。
+
 ## 已知限制
 
 四次尝试里只有最后一次三个目标同时成立。明细在 `evidence/r186/ATTEMPTS.json`。没有把失败从记录里删掉。
