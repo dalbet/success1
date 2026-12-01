@@ -438,6 +438,15 @@ def _two_rim_candidates(ring, bowl_pos, cheese_pos) -> list[dict]:
     return out
 
 
+def _frame_options(row, bowl_pos) -> list[tuple[str, np.ndarray]]:
+    """The two parallel-jaw frames on one rim: as framed, and its half turn."""
+    framed = _jaw_frame(row, bowl_pos)
+    if framed is None:
+        return []
+    rot = np.asarray(framed[1], dtype=np.float64)
+    return [("as_framed", rot), ("half_turn", rot @ JAW_HALF_TURN)]
+
+
 def _ring_order(ring, bowl_pos, cheese_pos) -> list[dict]:
     """The distance-ordered pair first, then the rest of the ring, far to near.
 
@@ -829,18 +838,36 @@ def plan_pinch(env) -> dict:
         # the open hand is clear without lifting lets the pads close on the wall.
         # The lifted poses put them on the rim's top edge, where a rim pinch is a
         # line contact and the bowl can hang off level (r189b/init2b: 0.410 rad).
+        #
+        # Both parallel-jaw orientations are evaluated.  The two are the same
+        # grasp, but the palm sits on opposite sides of the rim, and the cheese is
+        # not in the middle of the bowl: the orientation that happens to be
+        # nearest the pre-connector wrist can be the one whose palm leans over
+        # the cheese.  The connector is given the plan's rotation, so the
+        # orientation chosen here is what the align phase gets anyway.
         deep = []
+        live_err = {}
         for row in _ring_order(ring, bowl, cheese):
-            trial = _clearance_target(env, row, bowl, prefer_rot=rot, allow_lift=False)
-            if trial is None:
+            frames = _frame_options(row, bowl)
+            if not frames:
                 continue
-            checked.append({**_candidate_record(row, trial), "stage": "nominal_height"})
-            if trial["ok"]:
-                deep.append(trial)
+            for label, frame_rot in frames:
+                trial = _clearance_target(env, row, bowl, prefer_rot=frame_rot,
+                                          allow_lift=False)
+                if trial is None:
+                    continue
+                err = parallel_jaw_error(frame_rot, rot)["grasp_rad"]
+                checked.append({**_candidate_record(row, trial),
+                                "stage": "nominal_height", "frame": label,
+                                "from_live_wrist_rad": round(float(err), 6)})
+                if trial["ok"]:
+                    deep.append(trial)
+                    live_err[id(trial)] = float(err)
         if deep:
             cheese_xy = np.asarray(cheese)[:2]
             chosen_clear = max(deep, key=lambda t: (
                 float(np.linalg.norm(np.asarray(t["rim"]["pos"])[:2] - cheese_xy)),
+                -float(live_err.get(id(t), 0.0)),
                 float(t.get("min_dist_m") or 0.0)))
             selection_stage = "nominal_height_away_from_cheese"
         else:
