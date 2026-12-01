@@ -438,6 +438,24 @@ def _two_rim_candidates(ring, bowl_pos, cheese_pos) -> list[dict]:
     return out
 
 
+def _ring_order(ring, bowl_pos, cheese_pos) -> list[dict]:
+    """The distance-ordered pair first, then the rest of the ring, far to near.
+
+    ``_two_rim_candidates`` decides *where* to stand when every rim has to be
+    lifted over the cheese.  When some rim does not, the lift order is the wrong
+    order: it picks the rim farthest from the cheese, which is exactly the rim
+    whose inner finger makes the hand lean over the cheese.  This order is only
+    a deterministic scan order; the choice is made by feasibility.
+    """
+    head = _two_rim_candidates(ring, bowl_pos, cheese_pos)
+    seen = {row["name"] for row in head}
+    cheese_xy = np.asarray(cheese_pos)[:2]
+    rest = [row for row in ring if row["name"] not in seen]
+    rest.sort(key=lambda row: -float(np.linalg.norm(
+        np.asarray(row["pos"])[:2] - cheese_xy)))
+    return head + rest
+
+
 def _rotvec_norm(a, b) -> float:
     """Angle of the rotation that takes ``b`` to ``a``."""
     from .motion import _rotvec_from_matrix
@@ -679,10 +697,11 @@ def _open_pose(shadow, row, bowl_pos, z_up: float, seed, prefer_rot=None) -> dic
     }
 
 
-def _clear_row(shadow, row, bowl_pos, seed, prefer_rot=None) -> dict | None:
+def _clear_row(shadow, row, bowl_pos, seed, prefer_rot=None,
+               allow_lift: bool = True) -> dict | None:
     """Nominal height, then one cheese-only lift. No live qpos write."""
     trial = _open_pose(shadow, row, bowl_pos, LOADED_Z_UP_M, seed, prefer_rot=prefer_rot)
-    if trial is None or trial["ok"]:
+    if trial is None or trial["ok"] or not allow_lift:
         return trial
     deficit = float(trial.get("cheese_deficit_m") or 0.0)
     cheese_only = deficit > 0.0 and all(
@@ -701,14 +720,16 @@ def _clear_row(shadow, row, bowl_pos, seed, prefer_rot=None) -> dict | None:
     return trial
 
 
-def _clearance_target(env, row, bowl_pos, prefer_rot=None) -> dict | None:
+def _clearance_target(env, row, bowl_pos, prefer_rot=None,
+                      allow_lift: bool = True) -> dict | None:
     """IK the open hand on the shadow model. Live qpos is not written."""
     from .motion import ShadowModel
     if _jaw_frame(row, bowl_pos, prefer_rot=prefer_rot) is None:
         return None
     shadow = ShadowModel(env.sim.model)
     shadow.sync(env.sim.data)
-    return _clear_row(shadow, row, bowl_pos, shadow.get_arm(), prefer_rot=prefer_rot)
+    return _clear_row(shadow, row, bowl_pos, shadow.get_arm(), prefer_rot=prefer_rot,
+                      allow_lift=allow_lift)
 
 
 def _candidate_record(row, trial) -> dict:
@@ -770,6 +791,8 @@ def public_plan(plan: dict) -> dict:
         "clearance_lift_m": plan.get("clearance_lift_m"),
         "cheese_penetration_m": plan.get("cheese_penetration_m"),
         "selection": plan.get("selection"),
+        "selection_basis": plan.get("selection_basis"),
+        "nominal_height_rims_clear": plan.get("nominal_height_rims_clear"),
         "min_clearance_m": plan.get("min_clearance_m"),
         "aperture_tol_m": plan.get("aperture_tol_m"),
         "planned_pad_half_gap_m": plan.get("planned_pad_half_gap_m"),
@@ -801,13 +824,35 @@ def plan_pinch(env) -> dict:
         cheese = goals.body_pos(env, "cream_cheese_1")
         checked = []
         chosen_clear = None
-        for row in _two_rim_candidates(ring, bowl, cheese):
-            trial = _clearance_target(env, row, bowl, prefer_rot=rot)
+        selection_stage = None
+        # Stage 1: every rim at the frozen nominal height, no lift.  A rim where
+        # the open hand is clear without lifting lets the pads close on the wall.
+        # The lifted poses put them on the rim's top edge, where a rim pinch is a
+        # line contact and the bowl can hang off level (r189b/init2b: 0.410 rad).
+        deep = []
+        for row in _ring_order(ring, bowl, cheese):
+            trial = _clearance_target(env, row, bowl, prefer_rot=rot, allow_lift=False)
             if trial is None:
                 continue
-            checked.append(_candidate_record(row, trial))
-            if trial["ok"] and chosen_clear is None:
-                chosen_clear = trial
+            checked.append({**_candidate_record(row, trial), "stage": "nominal_height"})
+            if trial["ok"]:
+                deep.append(trial)
+        if deep:
+            cheese_xy = np.asarray(cheese)[:2]
+            chosen_clear = max(deep, key=lambda t: (
+                float(np.linalg.norm(np.asarray(t["rim"]["pos"])[:2] - cheese_xy)),
+                float(t.get("min_dist_m") or 0.0)))
+            selection_stage = "nominal_height_away_from_cheese"
+        else:
+            # Stage 2: the old behaviour, one measured cheese-only lift per rim.
+            for row in _two_rim_candidates(ring, bowl, cheese):
+                trial = _clearance_target(env, row, bowl, prefer_rot=rot)
+                if trial is None:
+                    continue
+                checked.append({**_candidate_record(row, trial), "stage": "lifted"})
+                if trial["ok"] and chosen_clear is None:
+                    chosen_clear = trial
+            selection_stage = "lifted_two_rims"
         if chosen_clear is None:
             return {"available": False, "reason": "open_hand_not_clear",
                     "candidates": checked, "class": "A",
@@ -841,7 +886,10 @@ def plan_pinch(env) -> dict:
             "tcp_z_up_m": chosen_clear.get("z_up_m", LOADED_Z_UP_M),
             "clearance_lift_m": chosen_clear.get("lift_m"),
             "cheese_penetration_m": chosen_clear.get("cheese_penetration_m"),
-            "selection": "full_hand_clearance_two_rims",
+            "selection": selection_stage or "full_hand_clearance_two_rims",
+            "selection_basis": ("nominal height first, then the rim farthest from the "
+                                "cheese; a measured cheese-only lift is the fallback"),
+            "nominal_height_rims_clear": [t["rim"]["name"] for t in deep],
             "hand_shape": "measured_finger_qpos",
             "tolerances": {
                 "jaw_m": TOL_JAW_M,
