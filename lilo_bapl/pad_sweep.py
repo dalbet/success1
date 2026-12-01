@@ -820,6 +820,25 @@ def public_plan(plan: dict) -> dict:
     return view
 
 
+def align_step_budget(error_rad: float, nominal_authority_rad_per_step: float) -> dict:
+    """Steps the alignment servo needs, sized from the *measured* yaw rate.
+
+    ``nominal_authority`` is ``output_max * dt`` from the OSC, which is a
+    normalised action clip rather than the yaw the arm resolves per step.  The
+    realised rate is a fraction of it (``OSC_ROT_TRACK_FRACTION``), measured on
+    C_6to1to7_r190_init2.  The tolerance and the cap are untouched: a budget
+    that is still too small fails the same way it did before, it is only no
+    longer the deadline that decides.
+    """
+    authority = max(float(nominal_authority_rad_per_step) * OSC_ROT_TRACK_FRACTION, 1e-6)
+    needed = int(max(0.0, float(error_rad)) / authority) + 1
+    steps = int(min(max(ALIGN_STEPS, needed + ALIGN_MARGIN_STEPS), ALIGN_MAX_STEPS))
+    return {"authority": authority, "needed": needed, "steps": steps,
+            "nominal_authority": float(nominal_authority_rad_per_step),
+            "fraction": OSC_ROT_TRACK_FRACTION,
+            "floor": ALIGN_STEPS, "cap": ALIGN_MAX_STEPS}
+
+
 def plan_pinch(env) -> dict:
     """One target from the live pads and the rim box whose wall faces the jaw."""
     tcp, rot = _site(env)
@@ -1366,10 +1385,11 @@ def execute_pinch(env, *, require_cheese: bool, rest_z: float,
     # 0.025 rad/step, so a legitimate 0.97 rad alignment was budgeted 49 steps
     # and cut at 0.315 rad.  Size the budget with the conservative measured
     # fraction so convergence, not the deadline, ends the servo.
-    authority = max(nominal_authority * OSC_ROT_TRACK_FRACTION, 1e-6)
     grasp_err0 = float(parallel_jaw_error(frozen_rot_exec, rot_now)["grasp_rad"])
-    needed = int(grasp_err0 / authority) + 1
-    align_steps = int(min(max(ALIGN_STEPS, needed + ALIGN_MARGIN_STEPS), ALIGN_MAX_STEPS))
+    budget = align_step_budget(grasp_err0, nominal_authority)
+    authority = float(budget["authority"])
+    needed = int(budget["needed"])
+    align_steps = int(budget["steps"])
     out["align_plan"] = {
         "planned_rot_error_rad": round(planned_rad, 6),
         "half_turn_rot_error_rad": round(half_rad, 6),
