@@ -30,12 +30,16 @@ WRIST = ROOT / "evidence/r186/frames/test_lift_wrist.png"
 
 DEV_RUNS = {
     "1": {
-        "run_id": "C_6to1to7_r188d_init1",
-        "plan": LAB / "runs_lilo/r188/plans/C_6to1to7_r188d_init1.json",
+        "run_id": os.environ.get("SUCCESS1_DEV_INIT1", "C_6to1to7_r188d_init1"),
+        "plan": Path(os.environ.get(
+            "SUCCESS1_DEV_INIT1_PLAN",
+            str(LAB / "runs_lilo/r188/plans/C_6to1to7_r188d_init1.json"))),
     },
     "2": {
-        "run_id": "C_6to1to7_r188d_init2",
-        "plan": LAB / "runs_lilo/r188/plans/C_6to1to7_r188d_init2.json",
+        "run_id": os.environ.get("SUCCESS1_DEV_INIT2", "C_6to1to7_r188d_init2"),
+        "plan": Path(os.environ.get(
+            "SUCCESS1_DEV_INIT2_PLAN",
+            str(LAB / "runs_lilo/r188/plans/C_6to1to7_r188d_init2.json"))),
     },
 }
 

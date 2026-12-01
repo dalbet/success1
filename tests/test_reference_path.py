@@ -133,7 +133,11 @@ class ReferencePathTests(unittest.TestCase):
         self.assertFalse(result["reference_rejected"]["endpoint_matches_target"])
         self.assertGreater(result["reference_rejected"]["endpoint"]["pos_error_m"], 0.01)
         if result.get("ok"):
-            self.assertIn(result["planner"], ("cartesian_checked", "direct_checked", "rrt_connect"))
+            self.assertIn(result["planner"], (
+                "cartesian_checked", "direct_checked", "rrt_connect",
+                "reference_path_adapted"))
+            end = np.asarray(result["path"][-1][:3])
+            self.assertLess(float(np.linalg.norm(end - np.asarray([0.55, 0.0, 0.0]))), 0.01)
 
     def test_matching_reference_path_can_be_reused(self):
         collision = _Collision(low=[5, 5, 5], high=[6, 6, 6])
@@ -156,6 +160,32 @@ class ReferencePathTests(unittest.TestCase):
         self.assertNotEqual(result.get("planner"), "evidence_reference_path")
         self.assertIn("endpoint_orientation", result["reference_rejected"]["reasons"])
         self.assertGreater(result["reference_rejected"]["endpoint"]["rot_error_rad"], 0.1)
+
+    def test_clear_prefix_can_be_extended_by_a_resolved_suffix(self):
+        wall = _Collision(low=[0.3, -1.0, -1.0], high=[0.5, 1.0, 1.0])
+        recorded = [_q([0.0, 0.0, 0.0]), _q([0.2, 0.0, 0.0]),
+                    _q([0.2, 1.2, 0.0]), _q([0.6, 1.2, 0.0]), _q([0.6, 0.8, 0.0])]
+        result = motion.plan_to_pose(
+            wall, target_pos=[0.7, 0.8, 0.0], target_rot=np.eye(3),
+            reference_path=recorded, goal_pos_tol_m=0.01, goal_rot_tol_rad=0.1,
+            time_limit_s=0.05, max_nodes=30)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["planner"], "reference_path_adapted")
+        self.assertTrue(result["endpoint_matches_target"])
+        self.assertLessEqual(result["reference_endpoint"]["pos_error_m"], 0.01)
+        self.assertLessEqual(result["reference_endpoint"]["rot_error_rad"], 0.1)
+
+    def test_resolved_suffix_in_collision_is_not_reused(self):
+        wall = _Collision(low=[0.3, -1.0, -1.0], high=[0.5, 1.0, 1.0])
+        recorded = [_q([0.0, 0.0, 0.0]), _q([0.2, 0.0, 0.0])]
+        result = motion.plan_to_pose(
+            wall, target_pos=[0.7, 0.0, 0.0], target_rot=np.eye(3),
+            reference_path=recorded, goal_pos_tol_m=0.01, goal_rot_tol_rad=0.1,
+            time_limit_s=0.05, max_nodes=30)
+        self.assertNotEqual(result.get("planner"), "reference_path_adapted")
+        self.assertNotEqual(result.get("planner"), "evidence_reference_path")
+        self.assertEqual(result["reference_rejected"]["adaptation"]["reason"],
+                         "adapted_suffix_in_collision")
 
     def test_settle_that_leaves_the_tolerance_is_not_arrival(self):
         env = _DriftEnv()

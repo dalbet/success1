@@ -719,6 +719,56 @@ def _reference_endpoint(shadow, q_last) -> tuple[np.ndarray, np.ndarray]:
             np.asarray(rot, dtype=np.float64).reshape(3, 3).copy())
 
 
+def _adapt_reference_endpoint(collision: CollisionModel, nodes, q_goal, target_pos,
+                               target_rot, *, terminal_policy, terminal_zone_m,
+                               goal_pos_tol_m, goal_rot_tol_rad) -> dict:
+    """Re-solve only the end of a clear reference path and check that joint link.
+
+    The recorded joints stay a prefix. They are not translated. The goal joint
+    configuration is the IK solution for this call's target, and both the new
+    suffix and the whole path have to pass the same collision check. The final
+    FK is accepted only inside the current position and orientation tolerances.
+    """
+    shadow = collision.shadow
+    q_now = shadow.get_arm()
+    try:
+        suffix = densify(nodes[-1], q_goal)
+        suffix_check = collision.check_path(suffix, policy=terminal_policy,
+                                            zone_m=terminal_zone_m)
+        if not suffix_check.get("ok"):
+            return {"ok": False, "reason": "adapted_suffix_in_collision",
+                    "suffix_check": suffix_check}
+        full = [np.asarray(q, dtype=np.float64).copy() for q in nodes]
+        full.extend(suffix[1:])
+        full_check = collision.check_path(full, policy=terminal_policy,
+                                          zone_m=terminal_zone_m)
+        if not full_check.get("ok"):
+            return {"ok": False, "reason": "adapted_path_in_collision",
+                    "suffix_check": suffix_check, "path_check": full_check}
+        end_pos, end_rot = _reference_endpoint(shadow, full[-1])
+        pos_err = float(np.linalg.norm(
+            end_pos - np.asarray(target_pos, dtype=np.float64).reshape(3)))
+        rot_err = float(np.linalg.norm(_rotvec(
+            end_rot, np.asarray(target_rot, dtype=np.float64).reshape(3, 3))))
+        endpoint = {"pos": [float(v) for v in end_pos],
+                    "pos_error_m": round(pos_err, 6),
+                    "rot_error_rad": round(rot_err, 6),
+                    "pos_tol_m": float(goal_pos_tol_m),
+                    "rot_tol_rad": float(goal_rot_tol_rad)}
+        if pos_err > float(goal_pos_tol_m) or rot_err > float(goal_rot_tol_rad):
+            return {"ok": False, "reason": "adapted_endpoint_mismatch",
+                    "endpoint": endpoint, "suffix_check": suffix_check,
+                    "path_check": full_check}
+        return {"ok": True, "planner": "reference_path_adapted", "path": full,
+                "path_check": full_check, "suffix_check": suffix_check,
+                "reference_endpoint": endpoint, "endpoint_matches_target": True,
+                "reference_path_used": False,
+                "reference_path_source": "declared reference_joint_path plus a re-solved suffix"}
+    finally:
+        shadow.set_arm(q_now)
+        shadow.forward()
+
+
 def plan_to_pose(collision: CollisionModel, target_pos, target_rot, *, seeds=None,
                  rng: np.random.Generator | None = None, time_limit_s: float = 12.0,
                  max_nodes: int = 2600,
@@ -836,6 +886,24 @@ def plan_to_pose(collision: CollisionModel, target_pos, target_rot, *, seeds=Non
                 "target": {"pos": [float(v) for v in target_pos],
                            "rot": [float(v) for v in np.asarray(target_rot).reshape(-1)]}}
     q_goal = np.asarray(chosen["q"], dtype=np.float64)
+    if (reference_rejected is not None
+            and reference_rejected.get("reasons") == ["endpoint_position"]
+            and reference_rejected.get("path_check_ok") is True
+            and reference_rejected.get("start_link_ok") is not False):
+        adapted = _adapt_reference_endpoint(
+            collision, nodes, q_goal, target_pos, target_rot,
+            terminal_policy=terminal_policy, terminal_zone_m=terminal_zone_m,
+            goal_pos_tol_m=goal_pos_tol_m, goal_rot_tol_rad=goal_rot_tol_rad)
+        if adapted.get("ok"):
+            adapted.update({
+                "ik": ik_rows, "chosen_ik": chosen, "nodes": adapted.get("nodes", 0),
+                "reference_rejected": reference_rejected,
+                "target": {"pos": [float(v) for v in np.asarray(target_pos, dtype=np.float64).reshape(3)],
+                           "rot": [float(v) for v in np.asarray(target_rot).reshape(-1)]},
+            })
+            return adapted
+        reference_rejected["adaptation"] = {
+            k: v for k, v in adapted.items() if k != "path"}
 
     line = plan_cartesian_line(collision, target_pos, target_rot, q_now,
                                terminal_policy=terminal_policy,
