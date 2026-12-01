@@ -1,0 +1,147 @@
+{
+ "schema": "handoff_arch_lab.r186_budget.v1",
+ "note": "Up to four 6to1to7 chains and two calibrations. Does not reopen r185.",
+ "does_not_touch": [
+  "configs/r185_budget.json",
+  "configs/r184_budget.json",
+  "configs/r183_budget.json"
+ ],
+ "policy_used": 9,
+ "policy_cap": 12,
+ "policy_authorised": false,
+ "expert_used": 0,
+ "expert_cap": 2,
+ "active_batch": null,
+ "batches": [
+  {
+   "batch_id": "r186_policy_v1",
+   "protocol": "handoff_arch_lab.pi05_batch.v2",
+   "authorised_at": "2026-12-01T05:17:45.932170+00:00",
+   "authorised_by": "r186 nominal aperture band",
+   "scope": "at most four 6to1to7 chains, 12 stages, 2 calibrations, 6000 physical steps",
+   "start_used": 0,
+   "authorised_units": 12,
+   "authorised_cap": 12,
+   "max_policy_stages": 12,
+   "max_expert_stages": 0,
+   "policy_stages_started": 9,
+   "expert_stages_started": 0,
+   "charged_stage_ids": [
+    "r186_6to1to7_band_v1:C:C_6to1to7_r186_band_init0:cheese_to_bowl",
+    "r186_6to1to7_band_v1:C:C_6to1to7_r186_band_init0:bowl_to_stove",
+    "r186_6to1to7_place_v1:C:C_6to1to7_r186_place_init0:cheese_to_bowl",
+    "r186_6to1to7_place_v1:C:C_6to1to7_r186_place_init0:bowl_to_stove",
+    "r186_6to1to7_level_v1:C:C_6to1to7_r186_level_init0:cheese_to_bowl",
+    "r186_6to1to7_level_v1:C:C_6to1to7_r186_level_init0:bowl_to_stove",
+    "r186_6to1to7_retreat_v1:C:C_6to1to7_r186_retreat_init0:cheese_to_bowl",
+    "r186_6to1to7_retreat_v1:C:C_6to1to7_r186_retreat_init0:bowl_to_stove",
+    "r186_6to1to7_retreat_v1:C:C_6to1to7_r186_retreat_init0:turn_on_stove"
+   ],
+   "status": "closed_stopped",
+   "closed_at": "2026-12-01T05:28:27.591547+00:00",
+   "closed_reason": "C_6to1to7_r186_retreat_init0 met the three-atom conjunction. Ledger charged 9 stages. The level chain's stove planner ran and failed before the charge point, so it is not in policy_used; counting that started stage makes 10, and 2 units are not enough for another 3-stage chain. Unused units are not refunded.",
+   "policy_used_at_close": 9
+  }
+ ],
+ "started": [
+  {
+   "id": "r186_6to1to7_band_v1:C:C_6to1to7_r186_band_init0:cheese_to_bowl",
+   "mode": "C",
+   "chain": "r186_6to1to7_band_v1",
+   "stage": "r186_6to1to7_band_v1:C:C_6to1to7_r186_band_init0:cheese_to_bowl",
+   "charged_at": "2026-12-01T05:19:08.767006+00:00"
+  },
+  {
+   "id": "r186_6to1to7_band_v1:C:C_6to1to7_r186_band_init0:bowl_to_stove",
+   "mode": "C",
+   "chain": "r186_6to1to7_band_v1",
+   "stage": "r186_6to1to7_band_v1:C:C_6to1to7_r186_band_init0:bowl_to_stove",
+   "charged_at": "2026-12-01T05:19:20.068157+00:00"
+  },
+  {
+   "id": "r186_6to1to7_place_v1:C:C_6to1to7_r186_place_init0:cheese_to_bowl",
+   "mode": "C",
+   "chain": "r186_6to1to7_place_v1",
+   "stage": "r186_6to1to7_place_v1:C:C_6to1to7_r186_place_init0:cheese_to_bowl",
+   "charged_at": "2026-12-01T05:24:03.969678+00:00"
+  },
+  {
+   "id": "r186_6to1to7_place_v1:C:C_6to1to7_r186_place_init0:bowl_to_stove",
+   "mode": "C",
+   "chain": "r186_6to1to7_place_v1",
+   "stage": "r186_6to1to7_place_v1:C:C_6to1to7_r186_place_init0:bowl_to_stove",
+   "charged_at": "2026-12-01T05:24:14.467501+00:00"
+  },
+  {
+   "id": "r186_6to1to7_level_v1:C:C_6to1to7_r186_level_init0:cheese_to_bowl",
+   "mode": "C",
+   "chain": "r186_6to1to7_level_v1",
+   "stage": "r186_6to1to7_level_v1:C:C_6to1to7_r186_level_init0:cheese_to_bowl",
+   "charged_at": "2026-12-01T05:25:32.027966+00:00"
+  },
+  {
+   "id": "r186_6to1to7_level_v1:C:C_6to1to7_r186_level_init0:bowl_to_stove",
+   "mode": "C",
+   "chain": "r186_6to1to7_level_v1",
+   "stage": "r186_6to1to7_level_v1:C:C_6to1to7_r186_level_init0:bowl_to_stove",
+   "charged_at": "2026-12-01T05:25:42.849750+00:00"
+  },
+  {
+   "id": "r186_6to1to7_retreat_v1:C:C_6to1to7_r186_retreat_init0:cheese_to_bowl",
+   "mode": "C",
+   "chain": "r186_6to1to7_retreat_v1",
+   "stage": "r186_6to1to7_retreat_v1:C:C_6to1to7_r186_retreat_init0:cheese_to_bowl",
+   "charged_at": "2026-12-01T05:27:11.674662+00:00"
+  },
+  {
+   "id": "r186_6to1to7_retreat_v1:C:C_6to1to7_r186_retreat_init0:bowl_to_stove",
+   "mode": "C",
+   "chain": "r186_6to1to7_retreat_v1",
+   "stage": "r186_6to1to7_retreat_v1:C:C_6to1to7_r186_retreat_init0:bowl_to_stove",
+   "charged_at": "2026-12-01T05:27:22.087813+00:00"
+  },
+  {
+   "id": "r186_6to1to7_retreat_v1:C:C_6to1to7_r186_retreat_init0:turn_on_stove",
+   "mode": "C",
+   "chain": "r186_6to1to7_retreat_v1",
+   "stage": "r186_6to1to7_retreat_v1:C:C_6to1to7_r186_retreat_init0:turn_on_stove",
+   "charged_at": "2026-12-01T05:27:33.100000+00:00"
+  }
+ ],
+ "expert_started": [],
+ "acceptance_pool": "unused",
+ "rounds": [],
+ "completed": [],
+ "usage_high_water": 9,
+ "history": [
+  {
+   "at": "2026-12-01T05:17:45.932170+00:00",
+   "event": "batch_authorised",
+   "batch_id": "r186_policy_v1",
+   "start_used": 0,
+   "authorised_units": 12,
+   "authorised_cap": 12,
+   "why": "at most four 6to1to7 chains, 12 stages, 2 calibrations, 6000 physical steps"
+  }
+ ],
+ "physical_step_cap": 6000,
+ "calibration_step_cap": 400,
+ "updated": "2026-12-01T05:27:33.100058+00:00",
+ "audit_corrections": [
+  {
+   "at": "2026-12-01T06:33:00+00:00",
+   "code": "r186_level_stove_stage_uncharged",
+   "rule": "charge a task stage at the first planner action or policy inference, whichever comes first",
+   "evidence": "runs_lilo/r186/chains/C_6to1to7_r186_level_init0 journal event plan stage=turn_on_stove reason=planning_failed:start_in_collision",
+   "ledger_policy_used_at_close": 9,
+   "ledger_policy_cap": 12,
+   "corrected_started_stages": 10,
+   "remaining_not_reusable": 2,
+   "policy_used_field_unchanged": true,
+   "refund": false,
+   "batch_reopened": false,
+   "verdicts_unchanged": true,
+   "note": "The original started[] list is unchanged. This correction does not add quota."
+  }
+ ]
+}

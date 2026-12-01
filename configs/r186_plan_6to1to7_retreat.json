@@ -1,0 +1,1394 @@
+{
+ "schema": "handoff_arch_lab.lilo_bapl_plan.v2",
+ "plan_id": "r186_6to1to7_retreat_v1",
+ "declared_at": "2026-11-30T10:27:00+00:00",
+ "revised_at": "2026-11-30T08:01:02.249060+00:00",
+ "revisions": [
+  {
+   "from": "lilo_bapl_goal_6to1to7_v5",
+   "to": "lilo_bapl_goal_6to1to7_v6",
+   "why": "the policy was fed an upside-down frame in every previous real run: InProcessLiberoEnv.observe() applied rotate_180 for human-facing evidence and pi05_libero.observe.build_obs(rotate=True) applied it again, so two 180-degree rotations cancelled out (official openpi/examples/libero/main.py flips exactly once). B_6to1_v4/v5 are therefore invalid mechanism evidence: 150 policy actions, zero contact, the cheese never moved.",
+   "changed": [
+    "lilo_bapl/env_inproc.py: observe(flip_images=...) with the policy path using flip_images=False",
+    "lilo_bapl/chain.py: policy observations request flip_images=False; reset may still return a human-facing frame",
+    "tests: image-contract regression + chain-level no-pre-flip assertion"
+   ],
+   "unchanged": "stages, thresholds (30 generations / 150 actions), targets, gates, payload condition, connector",
+   "zero_policy_evidence": [
+    "runs_lilo/policy_free_verification/obs_contract.json",
+    "runs_lilo/policy_free_verification/obs_policy_agentview.png",
+    "runs_lilo/policy_free_verification/obs_old_double_flip_agentview.png"
+   ],
+   "invalidated_runs": [
+    "runs_lilo/chains/B_6to1_v4/verdict.json",
+    "runs_lilo/chains/B_6to1_v5/verdict.json"
+   ],
+   "budget_note": "b9 was closed after 1 charged unit in v4 and 1 in v5; the user authorised 2 extra units, recorded as b10"
+  },
+  {
+   "from": "lilo_bapl_goal_6to1to7_v4",
+   "to": "lilo_bapl_goal_6to1to7_v5",
+   "why": "B_6to1_v4 showed the frozen policy is now really called (generations=8, actions=40, connector 224 steps) but stopped on generation_limit with contact=false and grasped_target_object=false: 8 generations x 5 actions = 40 steps is far below the LIBERO reference horizon (1000) and below the round-6 protocol (30 generations / 150 actions). The cap truncated the grasp-and-place skill halfway; it was a plan parameter, not a LiLo failure.",
+   "changed": {
+    "max_generations": {
+     "cheese_to_bowl": [
+      8,
+      30
+     ],
+     "bowl_to_stove": [
+      10,
+      30
+     ],
+     "turn_on_stove": [
+      8,
+      30
+     ]
+    },
+    "max_actions": {
+     "cheese_to_bowl": [
+      130,
+      150
+     ],
+     "bowl_to_stove": [
+      150,
+      150
+     ],
+     "turn_on_stove": [
+      130,
+      150
+     ]
+    }
+   },
+   "unchanged": "connector planner/bridge, BAPL gate, payload condition, success thresholds, targets and stage order",
+   "evidence": [
+    "runs_lilo/chains/B_6to1_v4/verdict.json",
+    "runs_lilo/chains/B_6to1_v4/journal.jsonl"
+   ],
+   "disclosure": "sequential design change after observing a generation_limit stop; it is disclosed here and in the final report, and B and C will share the same v5 caps so the comparison stays paired"
+  },
+  {
+   "from": "lilo_bapl_goal_6to1to7_v3",
+   "to": "lilo_bapl_goal_6to1to7_v4",
+   "why": "the first real v3 stage (B_6to1_v3) exposed an interface defect after the horizon fix: the connector reached in 224 steps against cheese_to_bowl max_actions=130, action_cap = 130-224 = 0, so the frozen policy was never called (verdict: policy_calls=0, generations=0, policy_actions=0, stopped_by=action_limit, total_physical_steps=224). The reach has its own budget (connector.execute_max_steps=320); subtracting it from the policy budget starves every long reach.",
+   "changed": [
+    "chain.py: max_actions now bounds policy env.step calls only; connector steps are recorded as physical steps and never subtracted",
+    "verdict stage.limits now carries max_policy_actions + connector_steps + max_physical_steps"
+   ],
+   "unchanged": "stages, thresholds, targets, gates, connector planner and budget units are byte-identical to v3",
+   "evidence": [
+    "runs_lilo/chains/B_6to1_v3/journal.jsonl",
+    "runs_lilo/chains/B_6to1_v3/verdict.json",
+    "tests/test_lilo_bapl_cpu.py (action-cap and connector-budget regressions)"
+   ],
+   "budget_note": "v3:cheese_to_bowl was charged (1 unit) but produced zero policy calls; it is kept as a defect-invalidated entry and the stage is re-run under v4"
+  },
+  {
+   "from": "lilo_bapl_goal_6to1to7_v2",
+   "to": "lilo_bapl_goal_6to1to7_v3",
+   "why": "v2:cheese_to_bowl was charged and then died on 'OffScreenRenderEnv' object has no attribute 'horizon' before any policy call (policy_call_count=0, actions_sent=1). resolve_horizon() now walks the wrapper chain; stage ids are append-only, so a fixed run needs a new plan id rather than a re-charge of the same id.",
+   "changed": [
+    "plan_id only; stages, thresholds, targets and gates are byte-identical to v2"
+   ],
+   "zero_policy_evidence": [
+    "runs_lilo/policy_free_verification/libero_goal_task6_init0_connector.json",
+    "tests/test_lilo_bapl_cpu.py (25 tests)",
+    "tests/test_pi05_cpu.py (59 tests)"
+   ],
+   "budget_note": "the defect consumed 1 of the 7 authorised units; the user authorised one extra unit, recorded as batch pi05_batch_b8_lilo_bapl_goal_topup (7 units from policy_used=2)"
+  },
+  {
+   "from": "lilo_bapl_goal_6to1to7_v6",
+   "to": "lilo_bapl_goal_6to1to7_v7",
+   "why": "round-7's mid-skill re-check reused the entry quiescence bound tcp_speed<=0.05 m/s inside the policy's own skill. A working policy moves at ~0.19 m/s, so C_6to1_v6b was refused ten actions after an entry gate that had passed at 3.7 mm/s. This is a category error (a statement about the instant of hand-off used during execution), not a threshold to loosen.",
+   "changed": [
+    "plan_id only; stages, connector, objects, seed, init_index, language and budget are byte-identical to v6",
+    "boundary.spec_version 1 -> 2: conditions split into entry / execution / reentry, each row declaring cadence, disposition, expected_behaviour and failure_meaning",
+    "tcp_speed is entry-only; during execution the same number is recorded every step and can never stop a run",
+    "new execution conditions: action_contract_ok, payload_released_before_destination, prior_objective_held, fixture_contact_clear, target_identity_stable",
+    "record-only execution evidence: tcp_speed (per step), progress_not_stalled (per generation window)",
+    "new deferred entry condition handoff_queue_empty, read at the first policy step after the stage-start cache reset",
+    "reentry set declared (4 conditions) but disabled: auto_recovery=false, control never returns to the connector in this round"
+   ],
+   "thresholds_loosened": [],
+   "thresholds_added": [
+    "action_contract_ok max_abs = 5.0: five times the OSC output_max clip, so a gross anomaly stops the run and ordinary saturation at 1.0 only increments a counter",
+    "payload_released_before_destination xy = 0.030 m: LIBERO's own ObjectState.check_ontop tolerance, already used by payload_ready",
+    "progress_not_stalled window = 4 generations: record-only, because the known-good baseline has a legitimate 3-generation plateau after its first gripper close"
+   ],
+   "zero_budget": "no service, no reset, no inference, no simulation: this revision is checked only by the CPU suite and by an offline replay of the already-recorded traces",
+   "budget_note": "configs/pi05_budget.json is not modified; b10 stays open with 4 units unspent"
+  },
+  {
+   "from": "lilo_bapl_goal_6to1to7_v7",
+   "to": "lilo_bapl_goal_6to1to7_v8",
+   "why": "three offline defects: (1) 'same seed' did not mean 'same initial state' -- the static fixtures are model.body_pos, which set_init_state never restores and which the placement sampler redrew from an unseeded legacy global np.random, so B_6to1_v6 and C_6to1_v6b started 12.54 mm apart; (2) the hand-over pose was a geometric '16 cm above the object' construction with no evidence that the frozen full-task policy works from there -- B_6to1_v6 closed its hand in mid-air at policy step 18; (3) 'no fixture contact' as a single count rejected the grasp, the placement and the knob press, and action_contract_ok was read as a distribution claim it cannot support.",
+   "changed": [
+    "init_state block: frozen digests + frozen fixture layout, produced by scripts/freeze_init_state.py and reproduced in a second process",
+    "connector.takeover: stage 1 entry is the grasp entry measured on the recorded successful trajectory (A_baseline_6_v1 replay), labelled candidate",
+    "connector.takeover: the target body is excluded from the free-space planner for the finger geoms only (a grasp terminates on the object)",
+    "boundary.spec_version 2 -> 3: contact policies per stage, init-state condition, action layers, evidence requirements on every condition",
+    "scope block: only cheese_to_bowl is executed with this round's units"
+   ],
+   "unchanged": "stages, language, seeds, init index, step/generation caps, payload thresholds, connectors' step budgets, the ledger and the batch (b10, 4 units)",
+   "thresholds_loosened": [],
+   "zero_budget_evidence": [
+    "runs_lilo/init_state_freeze/p1.json",
+    "runs_lilo/init_state_freeze/p2.json",
+    "runs_lilo/init_state_freeze/frozen.json",
+    "runs_lilo/replay/a_baseline_replay.json"
+   ],
+   "budget_note": "configs/pi05_budget.json is not modified; b10 stays open with 4 units"
+  },
+  {
+   "from": "lilo_bapl_goal_6to1_flashrt_diag_v1",
+   "to": "lilo_bapl_goal_6to1to7_flashrt_composite_v1",
+   "why": "one new candidate diagnostic of the full 6-1-7 chain under composite_conjunction_v1. b11 stays closed and its joint_success=false is not rewritten.",
+   "changed": [
+    "adds turn_on_stove",
+    "composite_protocol composite_conjunction_v1",
+    "bounded_hold_v1 before turn_on_stove only",
+    "profile C, 3 policy units, 0 expert"
+   ],
+   "unchanged": [
+    "cheese evidence path and bowl geometric candidate",
+    "init recipe and expected digests",
+    "flashrt_official_8_7",
+    "30 mm and 0.02 m/s thresholds",
+    "b10 and b11 ledger rows"
+   ]
+  },
+  {
+   "from": "lilo_bapl_goal_6to1to7_flashrt_composite_v1",
+   "to": "lilo_bapl_goal_6to1to7_flashrt_hybrid_v1",
+   "why": "candidate diagnostic of planner-owned loaded transport after a real policy grasp confirm. hybrid/oracle-assisted; not a pi0.5 autonomous transport claim and not a full LiLo/BAPL reproduction.",
+   "changed": [
+    "hybrid_handoff enabled on bowl_to_stove",
+    "grasp confirm after every policy step, then cache flush and planner carry",
+    "physical_step_declaration.total_cap_physical_steps 1480 -> 1880 (carry 400)",
+    "kinematics_trace remains on bowl_to_stove; contact pairs and finger qpos recorded",
+    "init_list of two frozen legal starts (index 0 and index 1)"
+   ],
+   "unchanged": [
+    "cheese_to_bowl evidence grasp entry",
+    "bowl_to_stove geometric candidate (no XY offset, no height change)",
+    "turn_on_stove frozen connector + policy",
+    "flashrt_official_8_7",
+    "native On, 30 mm, contact, bounded_hold_v1, composite_conjunction_v1",
+    "image contract, action scale, approach height",
+    "b10-b13 ledger rows"
+   ],
+   "not_claimed": [
+    "pi05_autonomous_transport",
+    "full_lilo_bapl_reproduction"
+   ]
+  }
+ ],
+ "suite": "libero_goal",
+ "env_bddl_task": 6,
+ "chain_task_ids": [
+  6,
+  1,
+  7
+ ],
+ "chain_task_names": [
+  "put_the_cream_cheese_in_the_bowl",
+  "put_the_bowl_on_the_stove",
+  "turn_on_the_stove"
+ ],
+ "seed": 0,
+ "init_index": 0,
+ "policy_seed": 4316,
+ "language_source": "benchmark task.language (the filename-derived prompt LIBERO evaluates with); the BDDL (:language) string differs for task 6 and is recorded in the facts table",
+ "objects": {
+  "cheese": "cream_cheese_1",
+  "bowl": "akita_black_bowl_1",
+  "stove": "flat_stove_1",
+  "stove_knob_joint": "flat_stove_1_button",
+  "cook_region": "flat_stove_1_cook_region"
+ },
+ "stages": [
+  {
+   "id": "cheese_to_bowl",
+   "task_id": 6,
+   "instruction": "put the cream cheese in the bowl",
+   "target": {
+    "name": "cream_cheese_1",
+    "body": "cream_cheese_1_main",
+    "kind": "cream_cheese",
+    "role": "grasp the cheese, place it in the bowl"
+   },
+   "skill": "grasp",
+   "atom": {
+    "id": "cheese_in_bowl",
+    "kind": "object_object",
+    "upper": "cream_cheese_1",
+    "lower": "akita_black_bowl_1",
+    "status": "native"
+   },
+   "max_actions": 150,
+   "max_generations": 30,
+   "goal": {
+    "check_every": 1,
+    "kind": "atom"
+   }
+  },
+  {
+   "id": "bowl_to_stove",
+   "task_id": 1,
+   "instruction": "put the bowl on the stove",
+   "target": {
+    "name": "akita_black_bowl_1",
+    "body": "akita_black_bowl_1_main",
+    "kind": "akita_black_bowl",
+    "role": "grasp the bowl, place it on the burner"
+   },
+   "skill": "grasp",
+   "atom": {
+    "id": "bowl_on_stove",
+    "kind": "object_site",
+    "object": "akita_black_bowl_1",
+    "site": "flat_stove_1_cook_region",
+    "parent": "flat_stove_1",
+    "status": "native"
+   },
+   "payload_gate": true,
+   "max_actions": 150,
+   "max_generations": 30,
+   "goal": {
+    "check_every": 1,
+    "kind": "atom"
+   }
+  },
+  {
+   "id": "turn_on_stove",
+   "task_id": 7,
+   "instruction": "turn on the stove",
+   "target": {
+    "name": "flat_stove_1",
+    "body": "flat_stove_1_button",
+    "kind": "flat_stove_button",
+    "role": "press the stove knob"
+   },
+   "skill": "interact",
+   "atom": {
+    "id": "stove_on",
+    "kind": "fixture_joint",
+    "fixture": "flat_stove_1",
+    "joint": "flat_stove_1_button",
+    "status": "native"
+   },
+   "max_actions": 150,
+   "max_generations": 30,
+   "goal": {
+    "check_every": 1,
+    "kind": "atom"
+   }
+  }
+ ],
+ "connector": {
+  "kind": "lilo_inspired_collision_aware_reaching",
+  "runs_before_every_stage": true,
+  "approach_clearance_m": 0.115,
+  "planner": "direct_checked_then_rrt_connect",
+  "planner_time_limit_s": 12.0,
+  "planner_max_nodes": 2600,
+  "path_resolution_rad": 0.05,
+  "clearance_m": 0.01,
+  "max_joint_step_rad": 0.03,
+  "track_tol_rad": 0.045,
+  "execute_max_steps": 320,
+  "gripper": "hold_current_state (never opens or closes on its own)",
+  "oracle": true,
+  "forbidden": [
+   "straight_line_without_collision_check",
+   "set_qpos_teleport",
+   "welding_a_free_object_to_the_gripper_in_the_sim"
+  ],
+  "note": "the planner may attach a held object kinematically in its *planning* model only; nothing is attached in the simulator",
+  "tcp_tol_m": 0.01,
+  "rot_tol_rad": 0.1,
+  "bridge": "servo the OSC's own goal in its origin frame, look-ahead 0.02 m / 0.10 rad; TCP waypoints are the FK image of the collision-checked joint path",
+  "bridge_revision": {
+   "at": "2026-11-28T12:40:00+00:00",
+   "when": "during zero-policy connector verification, before any real chain with a working bridge",
+   "before": {
+    "execute_max_steps": 120,
+    "track_tol_rad": 0.045
+   },
+   "after": {
+    "execute_max_steps": 320,
+    "tcp_tol_m": 0.01,
+    "rot_tol_rad": 0.1
+   },
+   "why": "the first bridge (joint error -> Jacobian twist -> OSC action) stalled: the measured trace trace_cheese_to_bowl.json shows dq=[-0.03,0,+0.03] with action==0 for 100 steps, a self-motion the Cartesian OSC cannot execute; the goal-servo bridge needs ~260 steps for stage 1 and ~26 for stage 2, and a 0.10 rad orientation tolerance to settle",
+   "evidence": [
+    "runs_lilo/policy_free_verification/osc_step_response.json",
+    "runs_lilo/policy_free_verification/osc_goal_servo.json",
+    "runs_lilo/policy_free_verification/trace_cheese_to_bowl.json"
+   ]
+  },
+  "takeover": {
+   "declared_by": "plan v8 (round 9)",
+   "not_proof_of": [
+    "policy_success_from_this_pose",
+    "in_distribution_start"
+   ],
+   "per_stage": {
+    "cheese_to_bowl": {
+     "mode": "evidence_grasp_entry",
+     "status": "candidate_not_verified",
+     "grasp_body": "cream_cheese_1_main",
+     "offset_local_m": [
+      -0.002496491,
+      0.011715998,
+      0.000990922
+     ],
+     "tcp_rot_local": [
+      0.000319207,
+      -0.992124554,
+      -0.125254811,
+      -0.999837142,
+      0.001943466,
+      -0.017941945,
+      0.018044073,
+      0.12524014,
+      -0.991962358
+     ],
+     "ik_seed_q": [
+      0.122351696,
+      0.805713759,
+      0.07546955,
+      -1.864368001,
+      -0.17023313,
+      2.791303707,
+      1.114223489
+     ],
+     "reference_joint_path": [
+      [
+       -0.016835419,
+       -0.139029007,
+       -0.016033845,
+       -2.415094879,
+       0.009510946,
+       2.199436757,
+       0.769083659
+      ],
+      [
+       -0.015115693,
+       -0.134388776,
+       -0.013684683,
+       -2.411772225,
+       0.011665206,
+       2.206668581,
+       0.770727441
+      ],
+      [
+       -0.012365355,
+       -0.123211211,
+       -0.007748556,
+       -2.404228566,
+       0.015012651,
+       2.219369838,
+       0.775835014
+      ],
+      [
+       -0.009042592,
+       -0.106987931,
+       0.000383481,
+       -2.392360069,
+       0.018266526,
+       2.232802131,
+       0.783764758
+      ],
+      [
+       -0.005418713,
+       -0.08695843,
+       0.009836273,
+       -2.376165545,
+       0.020929489,
+       2.245036599,
+       0.793795304
+      ],
+      [
+       -0.001698158,
+       -0.063920954,
+       0.019919305,
+       -2.356009832,
+       0.022669901,
+       2.255509872,
+       0.805284101
+      ],
+      [
+       0.001920186,
+       -0.03807031,
+       0.029928896,
+       -2.332413273,
+       0.023246291,
+       2.264582646,
+       0.817773843
+      ],
+      [
+       0.005409383,
+       -0.009770805,
+       0.039700779,
+       -2.305856133,
+       0.022794785,
+       2.272344596,
+       0.83087916
+      ],
+      [
+       0.008810922,
+       0.020511585,
+       0.049267278,
+       -2.276810928,
+       0.021272165,
+       2.278810702,
+       0.84445058
+      ],
+      [
+       0.012151249,
+       0.052384723,
+       0.058576747,
+       -2.245713248,
+       0.01866632,
+       2.284115853,
+       0.858378152
+      ],
+      [
+       0.015470298,
+       0.085515294,
+       0.067600292,
+       -2.212887934,
+       0.01503234,
+       2.288370367,
+       0.872603636
+      ],
+      [
+       0.01883136,
+       0.119701038,
+       0.076407592,
+       -2.178500964,
+       0.010833884,
+       2.291708674,
+       0.886964832
+      ],
+      [
+       0.022249743,
+       0.154735071,
+       0.084859977,
+       -2.142791658,
+       0.006015066,
+       2.294114637,
+       0.901394361
+      ],
+      [
+       0.025783908,
+       0.190486715,
+       0.092940267,
+       -2.105875615,
+       0.000436626,
+       2.295764294,
+       0.915889275
+      ],
+      [
+       0.029482928,
+       0.226884421,
+       0.10060781,
+       -2.067841085,
+       -0.0058851,
+       2.296698969,
+       0.930457919
+      ],
+      [
+       0.033391049,
+       0.264035809,
+       0.107820952,
+       -2.028693362,
+       -0.012860769,
+       2.297148199,
+       0.944964788
+      ],
+      [
+       0.037469159,
+       0.302714905,
+       0.114150629,
+       -1.988056976,
+       -0.02076344,
+       2.298025561,
+       0.959296994
+      ],
+      [
+       0.041761227,
+       0.342970603,
+       0.119659561,
+       -1.945904302,
+       -0.029206314,
+       2.29895224,
+       0.973073114
+      ],
+      [
+       0.046266411,
+       0.38453844,
+       0.1242295,
+       -1.90257106,
+       -0.038008885,
+       2.299645349,
+       0.986144641
+      ],
+      [
+       0.05089505,
+       0.427123863,
+       0.127522171,
+       -1.85893223,
+       -0.047078595,
+       2.300593457,
+       0.998211864
+      ],
+      [
+       0.055454722,
+       0.468601234,
+       0.12943662,
+       -1.817959041,
+       -0.055754372,
+       2.302737024,
+       1.008565012
+      ],
+      [
+       0.059839412,
+       0.507045263,
+       0.130160912,
+       -1.783164101,
+       -0.06350964,
+       2.305997435,
+       1.016918652
+      ],
+      [
+       0.064014741,
+       0.541895572,
+       0.129875042,
+       -1.755056056,
+       -0.070430466,
+       2.312050051,
+       1.023679179
+      ],
+      [
+       0.06797643,
+       0.572866269,
+       0.128697789,
+       -1.733626048,
+       -0.076808328,
+       2.321630679,
+       1.029391391
+      ],
+      [
+       0.071804474,
+       0.600212034,
+       0.126794882,
+       -1.71848497,
+       -0.082974656,
+       2.334678237,
+       1.03445545
+      ],
+      [
+       0.075580336,
+       0.624845175,
+       0.124370828,
+       -1.708496959,
+       -0.089069622,
+       2.351645932,
+       1.039160321
+      ],
+      [
+       0.079158376,
+       0.644159814,
+       0.122139782,
+       -1.705807208,
+       -0.094036946,
+       2.369653195,
+       1.043263018
+      ],
+      [
+       0.082437094,
+       0.658733295,
+       0.119892257,
+       -1.710253746,
+       -0.098072492,
+       2.391215447,
+       1.046894247
+      ],
+      [
+       0.085525921,
+       0.67101096,
+       0.117264213,
+       -1.720119163,
+       -0.102082416,
+       2.41826807,
+       1.050510934
+      ],
+      [
+       0.088525052,
+       0.681920551,
+       0.114283468,
+       -1.73436375,
+       -0.106444987,
+       2.45059633,
+       1.054432942
+      ],
+      [
+       0.091491266,
+       0.692047175,
+       0.111010724,
+       -1.752021719,
+       -0.11129063,
+       2.487699813,
+       1.058814554
+      ],
+      [
+       0.094559097,
+       0.70211564,
+       0.107437187,
+       -1.772458158,
+       -0.116961054,
+       2.527294961,
+       1.063918479
+      ],
+      [
+       0.09783674,
+       0.712969146,
+       0.103526684,
+       -1.79391133,
+       -0.123622581,
+       2.569109153,
+       1.070044288
+      ],
+      [
+       0.101334575,
+       0.725258266,
+       0.099177513,
+       -1.815019713,
+       -0.131156393,
+       2.612872767,
+       1.077196415
+      ],
+      [
+       0.105033538,
+       0.739686373,
+       0.094377869,
+       -1.834281036,
+       -0.139233147,
+       2.657235843,
+       1.084976471
+      ],
+      [
+       0.108852996,
+       0.756576226,
+       0.089235051,
+       -1.850009023,
+       -0.147206593,
+       2.699465084,
+       1.092770392
+      ],
+      [
+       0.11291066,
+       0.774559436,
+       0.084251431,
+       -1.860489829,
+       -0.154748958,
+       2.737186381,
+       1.100533464
+      ],
+      [
+       0.117310269,
+       0.792053898,
+       0.079430261,
+       -1.86571487,
+       -0.162225755,
+       2.768787292,
+       1.107935652
+      ],
+      [
+       0.122351696,
+       0.805713759,
+       0.07546955,
+       -1.864368001,
+       -0.17023313,
+       2.791303707,
+       1.114223489
+      ]
+     ],
+     "reference_joint_path_source": {
+      "path": "runs_lilo/replay/a_baseline_trace.json",
+      "points": 39,
+      "ends_at_step": 37,
+      "no_policy_executed": true,
+      "why_needed": "an RRT route that reaches this gap has to pass the cheese inside the 5 mm corridor margin (measured 1.4 mm on the finger/cheese pair), so the measured route is the only verified way to arrive without touching the payload"
+     },
+     "target_body": "cream_cheese_1_main",
+     "evidence": {
+      "source": "runs_lilo/replay/a_baseline_replay.json",
+      "derivation": "TCP pose at the last open-hand step before the recorded successful run first commanded the gripper closed (step 38), expressed in the cheese's own frame",
+      "height_above_target_m": 0.000990922,
+      "target_yaw_rad": 3.141592654,
+      "tcp_rot_local": [
+       0.000319207,
+       -0.992124554,
+       -0.125254811,
+       -0.999837142,
+       0.001943466,
+       -0.017941945,
+       0.018044073,
+       0.12524014,
+       -0.991962358
+      ],
+      "orientation_mode": "recorded_tcp_rotation_in_object_frame",
+      "replay_fidelity": true,
+      "replay_reconstruction_max_delta_m": 7.778e-06,
+      "what_it_does_not_show": "the policy's behaviour from this pose with a fresh chunk cache; the recorded rollout carried its own observation history"
+     },
+     "source_state_evidence": true,
+     "policy_basin_evidence": false
+    },
+    "bowl_to_stove": {
+     "mode": "geometric_candidate",
+     "status": "candidate",
+     "grasp_body": "akita_black_bowl_1_main",
+     "source_state_evidence": false,
+     "policy_basin_evidence": false,
+     "evidence": {
+      "level": "candidate_diagnostic_entry",
+      "not": "verified_entry",
+      "why": "no recorded successful task-1 trajectory. The pose stays the existing geometric candidate (clearance 0.115 m along object up, yaw-quantised top-down). One diagnostic grant does not promote it."
+     }
+    },
+    "turn_on_stove": {
+     "mode": "geometric_candidate",
+     "status": "candidate",
+     "grasp_body": "flat_stove_1_button",
+     "source_state_evidence": false,
+     "policy_basin_evidence": false,
+     "no_departure_path": true,
+     "no_reverse_joint_command": true,
+     "knob_rule": {
+      "written_before_execution": true,
+      "reference": "flat_stove_1_button",
+      "reference_body": "flat_stove_1_button",
+      "approach": "translation along the button body's up axis by GRASP_OFFSET_M 0.022 plus approach_clearance_m 0.115, then yaw-quantised top-down. This is not a commanded rotation about the knob axis.",
+      "departure": "the connector does not append a retreat after arrival, so it does not command a reverse rotation that would turn the knob back.",
+      "toggle_risk": "contact during the approach, or the policy's own press, can still move the joint. That motion is recorded as knob_qpos. This plan does not add a retreat, a retry, or a physics change to undo it.",
+      "control": "Cartesian OSC only",
+      "measured_before_execution": {
+       "process": "scripts/preflight_task6_stage3.py",
+       "joint_type": "hinge (mjJNT_HINGE=3)",
+       "axis": [
+        0.0,
+        0.0,
+        1.0
+       ],
+       "range": [
+        -0.005,
+        2.1
+       ],
+       "qpos_at_task6_init": 0.0,
+       "button_body_up": [
+        0.0,
+        0.0,
+        1.0
+       ],
+       "up_dot_axis": 1.0,
+       "meaning": "the geometric approach translates along the hinge axis. It does not command a rotation about that axis, and the connector appends no departure that could turn the knob back. Contact can still move qpos; that value is recorded and is not undone."
+      }
+     },
+     "evidence": {
+      "level": "candidate_diagnostic_entry",
+      "not": "verified_entry",
+      "why": "no recorded successful task-7 basin. The pose is the existing geometric candidate on the actual button body. One diagnostic grant does not promote it."
+     }
+    }
+   },
+   "insertion_rule": {
+    "who": "finger geoms of the gripper only",
+    "against": "the declared grasp_body of the stage",
+    "why": "a grasp terminates on the object, so a 1 cm-clearance free-space planner would reject every pose from which the recorded policy closed its hand; the arm, wrist and palm stay obstacles",
+    "recorded_in": "connector plan evidence (insertion_exclusions)"
+   }
+  },
+  "approach_clearance_m_used_by": "geometric_candidate stages only",
+  "corridor_clearance_m": 0.005,
+  "final_settle_steps": 24,
+  "final_tol_m": 0.002,
+  "final_settle_basis": "the bridge stops the waypoint loop when the last waypoint is inside tcp_tol_m (10 mm), which leaves a hand-over pose up to a centimetre high. 24 extra servo steps are allowed to close that residual to 2 mm; the measured cost and the residual actually reached are reported, never assumed",
+  "terminal_zone_m": 0.02,
+  "terminal_zone_basis": "the recorded descent enters the gap between the bowl and the cheese before the grasp: the last three recorded waypoints have their TCP within 16.1 mm of the entry and the palm as close as 3.8 mm to the bowl (scripts/check_reference_path.py). The contact policy governs that approach; the 10 mm arrival tolerance still decides whether the servo has arrived",
+  "corridor_clearance_basis": "the recorded successful joint path -- which is physically reachable -- tightest non-terminal gap to anything that is not the target is 9.66 mm at the palm/bowl pair (scripts/check_reference_path.py); a 10 mm hard margin therefore rejects the very descent the successful run used. 5 mm keeps a 4.66 mm buffer and still refuses any actual contact outside the terminal zone",
+  "terminal_contact_policy": {
+   "declared_by": "plan v8 (round 9)",
+   "stage": "cheese_to_bowl",
+   "policy": {
+    "id": "grasp_place_into_bowl",
+    "expected": [
+     {
+      "other": "cream_cheese_1_main",
+      "why": "the grasp itself (fingers/palm)"
+     },
+     {
+      "other": "akita_black_bowl_1_main",
+      "why": "placement support while the payload is lowered"
+     },
+     {
+      "other": "table",
+      "why": "the table supports the object and may touch the gripper"
+     }
+    ],
+    "ignored": [
+     {
+      "other": "flat_stove_1_main",
+      "why": "the stove is scenery for this stage"
+     }
+    ],
+    "forbidden": [
+     "wooden_cabinet_1",
+     "wine_rack_1",
+     "plate_1",
+     "wine_bottle_1",
+     "world"
+    ]
+   },
+   "zone_m": 0.02,
+   "why": "the arrival pose is a grasp, not a free-space waypoint: the recorded entry carries finger-on-table and palm-on-bowl contact, so the terminal pose is judged by the stage's declared contact pairs. Expected/ignored pairs stand there; forbidden and unclassified pairs still refuse the plan",
+   "corridor_unchanged": "every path point outside the terminal zone is checked against the declared 5 mm corridor margin",
+   "measured_at_the_recorded_entry": {
+    "finger_table_depth_m": -0.00098,
+    "palm_bowl_depth_m": -0.007863,
+    "source": "scripts/probe_entry_contacts.py"
+   }
+  }
+ },
+ "boundary": {
+  "profile": "bapl_protocol_only",
+  "gate_before_first_policy_call": true,
+  "reverify_every_generations": 2,
+  "auto_retry": false,
+  "auto_recovery": false,
+  "not_claimed": [
+   "boundary_explicit_training",
+   "boundary_expanding_self_improvement",
+   "learned_boundary_for_pi05"
+  ],
+  "paper_numbers_not_used": [
+   "8-12 cm approach window",
+   "4-chunk bounded call"
+  ],
+  "spec_version": 3,
+  "phases": {
+   "entry": "before the policy owns control: is it safe and well-posed to hand over now",
+   "execution": "while the policy owns control: action contract, safety, object identity, prior goal, progress",
+   "reentry": "before the connector moves the arm again: the whole entry set is re-evaluated from scratch"
+  },
+  "phase_rules": {
+   "entry_speed_is_never_an_execution_condition": true,
+   "execution_records_tcp_speed_but_never_stops_on_it": true,
+   "reentry_requires_full_entry_reevaluation": true,
+   "reentry_enabled_this_round": false,
+   "reentry_disabled_because": "auto_recovery=false: a refusal stops the chain, so control never returns to the connector",
+   "record_conditions_can_never_stop": true
+  },
+  "execution": {
+   "reverify_every_generations": 2,
+   "stall_window_generations": 4,
+   "stall_disposition": "record_only",
+   "stall_disposition_because": "the only known successful baseline (A_baseline_6_v1) has a legitimate 3-generation plateau after its first gripper close, so any stop window small enough to be useful would have rejected a run that succeeded",
+   "release_xy_tolerance_m": 0.03,
+   "action_abs_max": 5.0,
+   "enforce_profiles": {
+    "action_contract_ok": [
+     "B",
+     "C"
+    ],
+    "handoff_queue_empty": [
+     "B",
+     "C"
+    ],
+    "others": [
+     "C"
+    ]
+   },
+   "evidence": [
+    "docs/round8_boundary_phase_revision.md"
+   ]
+  },
+  "contact_policies": "declared in lilo_bapl/boundary.py (CONTACT_POLICY)",
+  "action_layers": "declared in lilo_bapl/boundary.py (ACTION_LAYERS)",
+  "init_state_condition": "init_state_matches_frozen (shared guard)"
+ },
+ "budget": {
+  "ledger": "configs/pi05_budget.json",
+  "batch_id": "pi05_batch_b14_flashrt_hybrid",
+  "authorised_policy_stages": 6,
+  "authorised_expert_stages": 0,
+  "does_not_borrow_from": [
+   "pi05_batch_b10_lilo_bapl_goal",
+   "pi05_batch_b11_flashrt_diag",
+   "pi05_batch_b12_flashrt_composite",
+   "pi05_batch_b13_bowl_xy_diag"
+  ],
+  "runs": [
+   "C_6to1to7_hybrid_init0_v1",
+   "C_6to1to7_hybrid_init1_v1"
+  ],
+  "max_chains": 2,
+  "max_stages_per_chain": 3,
+  "stages_per_run": 3,
+  "unused_units_need_not_be_spent": true
+ },
+ "stop_reasons": [
+  "joint_success",
+  "stage_goal_not_met",
+  "prior_atom_lost",
+  "plan_failed",
+  "ik_failed",
+  "connector_not_converged",
+  "connector_collision",
+  "boundary_conditions_not_met",
+  "boundary_evidence_unavailable",
+  "boundary_violated_mid_skill",
+  "generation_limit",
+  "action_limit",
+  "budget_not_authorised",
+  "policy_error",
+  "env_error",
+  "group2_not_authorised",
+  "init_state_mismatch",
+  "init_state_unverifiable",
+  "composite_success",
+  "composite_not_met",
+  "handoff_wait_timeout",
+  "handoff_wait_dt_mismatch",
+  "handoff_wait_budget_inconsistent",
+  "handoff_evidence_missing",
+  "payload_slipped_during_wait",
+  "prior_atom_lost_during_wait",
+  "hybrid_grasp_confirmed",
+  "hybrid_carry_failed",
+  "grasp_lost_during_carry",
+  "release_refused_no_support",
+  "payload_out_of_bounds",
+  "bowl_tilt_limit",
+  "tcp_speed_limit",
+  "tcp_accel_limit",
+  "planning_wrote_live_qpos"
+ ],
+ "init_state": {
+  "scheme": "one env per chain, exactly one reset (a second reset raises), set_init_state(init file entry), frozen fixture layout applied to model.body_pos/body_quat, then settle with zero actions and an open gripper",
+  "freeze_file": "runs_lilo/init_state_freeze/frozen.json",
+  "suite": "libero_goal",
+  "task_id": 6,
+  "init_index": 0,
+  "seed": 0,
+  "settle_steps": 10,
+  "init_file": {
+   "path": "/home/host/page-dmh/machenta_exp/handoff_arch_lab/envdeps/b5/libero/libero/init_files/libero_goal/put_the_cream_cheese_in_the_bowl.pruned_init",
+   "sha256": "524de11d240f33b93d5218b1779a1ded1037950fcf865f07d0c0029cc48cf3f5",
+   "index": 0,
+   "n_states": 50,
+   "width": 79,
+   "digest": "c9d1d6c9b4359d88b8257adc6f053d6794836f176f1d92f4e05ec8be935b1af7"
+  },
+  "expected_digests": {
+   "init_state": "9f4c43a5698506a7c31bbd4726b5cc64ab7734d51466067345f09fd4e591062a",
+   "fixture_layout_local": "3498b0fda66a8bfb30c273f9ab2ad70793d95fcc70cf69042ee857ef598455d7"
+  },
+  "frozen_fixture_layout": {
+   "wooden_cabinet_1_main": {
+    "pos": [
+     0.031360891,
+     -0.231488067,
+     0.905
+    ],
+    "quat": [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   },
+   "flat_stove_1_main": {
+    "pos": [
+     -0.418257414,
+     0.200404368,
+     0.905
+    ],
+    "quat": [
+     1.0,
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   "wine_rack_1_main": {
+    "pos": [
+     -0.254436865,
+     -0.252599757,
+     0.92
+    ],
+    "quat": [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   }
+  },
+  "verified_by": {
+   "process_1": "runs_lilo/init_state_freeze/p1.json",
+   "process_2": "runs_lilo/init_state_freeze/p2.json",
+   "result": "both digests identical across two independent processes",
+   "reproduce": "scripts/freeze_init_state.py --verify-against runs_lilo/init_state_freeze/frozen.json"
+  },
+  "stack": {
+   "interpreter": "/home/host/page-dmh/openwam_harness/envs/rpent/bin/python",
+   "PYTHONPATH": "envdeps/b5",
+   "LIBERO_CONFIG_PATH": "envdeps/b5/config",
+   "why": "a freeze recorded under a different simulator stack is not comparable: robosuite 1.4.0 names the gripper bodies differently from 1.5.2 and builds a different model"
+  },
+  "excluded_from_digests": [
+   "wall clock",
+   "pid",
+   "reset counters",
+   "service uptime",
+   "camera frames"
+  ],
+  "stage_transitions": {
+   "reset_between_stages": false,
+   "why": "the chain holds one env and one reset; a later stage inherits the state the previous stage produced",
+   "consequence": "B and C are comparable only at the chain's first stage. Later stages are natural-chain continuations and are never claimed to be paired."
+  },
+  "historical_baseline_scene_delta": {
+   "source": "runs_lilo/chains/A_baseline_6_v1/journal.jsonl reset event",
+   "max_delta_m": 0.015914534,
+   "what_differs": "static fixtures only (up to ~16 mm); the robot and the movable objects differ by <= 0.02 mm because set_init_state restores them",
+   "why_acceptable": "the fixtures are scenery for this skill and no contact with them is expected or allowed"
+  }
+ },
+ "scope": {
+  "authorised_profiles": [
+   "C"
+  ],
+  "authorised_runs": [
+   "C_6to1to7_hybrid_init0_v1",
+   "C_6to1to7_hybrid_init1_v1"
+  ],
+  "max_chains": 2,
+  "max_stages_per_run": 3,
+  "authorised_stage_sequence": [
+   "cheese_to_bowl",
+   "bowl_to_stove",
+   "turn_on_stove"
+  ],
+  "no_reset_between_stages": true,
+  "no_rehome": true,
+  "no_object_relocation": true,
+  "no_expert": true,
+  "no_rerun": true,
+  "no_threshold_change_during_run": true,
+  "no_auto_regrasp": true,
+  "no_xy_entry_trial": true,
+  "no_forced_gripper_opening": true,
+  "no_pure_A": true,
+  "no_native_single_task_retest": true,
+  "candidate_diagnostic": true,
+  "verified_entry": false,
+  "hybrid_oracle_assisted": true,
+  "ordinary_task_failure_allows_second_chain": true,
+  "infra_contract_judgment_stops_batch": true
+ },
+ "parent_plan": "lilo_bapl_goal_6to1to7_flashrt_composite_v1",
+ "diagnostic": {
+  "run_ids": [
+   "C_6to1to7_hybrid_init0_v1",
+   "C_6to1to7_hybrid_init1_v1"
+  ],
+  "profile": "C",
+  "label": "hybrid/oracle-assisted",
+  "what_this_is": "two natural chains, each at most cheese_to_bowl -> hybrid bowl carry -> turn_on_stove under composite_conjunction_v1. Candidate mechanism diagnostic. Not a verified entry, not a rate, not a LiLo reproduction.",
+  "verified_entry": false,
+  "one_success_is_not_verified_entry": true,
+  "not_attributed_to_one_component": [
+   "FlashRT",
+   "LiLo",
+   "BAPL",
+   "pi0.5_autonomous_transport"
+  ]
+ },
+ "policy_contract": "openpi_original_weights",
+ "entry_authorisation": {
+  "explore": false,
+  "note": "a top-level grant is not used. Each stage needs its own per_stage grant; authorising only stage 2 would leave stage 1 implicit.",
+  "per_stage": {
+   "cheese_to_bowl": {
+    "explore": true,
+    "scope": "diagnostic",
+    "stage": "cheese_to_bowl",
+    "reason": "one recorded A_baseline grasp entry is a candidate, not a multi-start basin. This grant allows one diagnostic execution and does not upgrade the entry to verified_entry."
+   },
+   "bowl_to_stove": {
+    "explore": true,
+    "scope": "diagnostic",
+    "stage": "bowl_to_stove",
+    "reason": "geometric candidate with no policy-basin evidence. This grant allows one diagnostic takeover after cheese is in the bowl. It is not a verified entry."
+   },
+   "turn_on_stove": {
+    "explore": true,
+    "scope": "diagnostic",
+    "stage": "turn_on_stove",
+    "reason": "geometric candidate on flat_stove_1_button, with no policy-basin evidence. This grant allows one diagnostic execution and does not upgrade the entry to verified_entry."
+   }
+  }
+ },
+ "physical_step_declaration": {
+  "reset_settle_steps_once": 10,
+  "no_reset_between_stages": true,
+  "per_stage": {
+   "connector_execute_max_steps": 320,
+   "settle_included_in_connector_cap": 24,
+   "arrival": {
+    "tcp_tol_m": 0.01,
+    "rot_tol_rad": 0.1,
+    "exit_when_arrived": true
+   },
+   "policy_max_actions": 150,
+   "policy_max_queries": 30,
+   "approved_actions_per_query": 5,
+   "returned_actions_per_query": 10
+  },
+  "historical_connector_steps_reference_only": {
+   "cheese_to_bowl": 218,
+   "bowl_to_stove": 108
+  },
+  "do_not_pad_to_historical_count": true,
+  "do_not_truncate_at_historical_index": true,
+  "handoff_wait_max_steps": 60,
+  "handoff_wait_requires_control_dt_s": 0.05,
+  "total_cap_physical_steps": 2100,
+  "formula": "reset_settle 10 + 3 * (connector 320 + policy 150) + handoff_wait 60 + planner_carry 400 + descend_extra 100 + aperture 90 + recovery 30",
+  "planner_carry_max_steps": 400,
+  "descend_extra_physical_steps": 220,
+  "descend_decision": {
+   "class": "A",
+   "stop_on_r182": "target_geom_drift at descend step 43 of 150, not a step-budget miss",
+   "why": "At TCP z 0.9539 the cheese and bowl began to move while the bowl-only contact log was empty. The shadow model shows the fully open radial pose penetrates the cheese by 24 mm and the palm by 8 mm. Half-gap 14 mm and +12 mm TCP leaves no collision-geom penetration with cheese, table, stove, or rim boxes."
+  }
+ },
+ "composite_protocol": "composite_conjunction_v1",
+ "scene_native_latch_covers": [
+  "cheese_in_bowl"
+ ],
+ "scene_native_latch_note": "task 6 BDDL goal is only On cream_cheese_1 akita_black_bowl_1. The latch is reported and is not required to prove bowl_on_stove or stove_on.",
+ "handoff_wait": {
+  "protocol": "bounded_hold_v1",
+  "new_this_round": true,
+  "not_a_consequence_of_b11": true,
+  "before_stages": [
+   "turn_on_stove"
+  ],
+  "max_seconds": 3.0,
+  "control_dt_s": 0.05,
+  "max_steps": 60,
+  "window": 5,
+  "whole_window_required": [
+   "prior_atoms",
+   "contact",
+   "xy_offset_m",
+   "rim_margin_m",
+   "speed_m_s"
+  ],
+  "not_applied_during_policy_motion": [
+   "speed_m_s"
+  ],
+  "control": "hold_completed_action",
+  "no_model_call": true,
+  "no_cached_action": true,
+  "no_new_trajectory": true,
+  "no_teleport": true,
+  "no_velocity_clear": true,
+  "no_physics_change": true,
+  "not_a_policy_unit": true,
+  "counts_in_physical_budget": true,
+  "stop_on": [
+   "timeout",
+   "payload_slip",
+   "prior_atom_lost",
+   "evidence_missing"
+  ]
+ },
+ "hybrid_handoff": {
+  "enabled": true,
+  "label": "hybrid/oracle-assisted",
+  "oracle_assisted": true,
+  "physical_attachment_in_mujoco": false,
+  "not_claimed": [
+   "pi05_autonomous_bowl_grasp",
+   "pi05_autonomous_transport",
+   "full_lilo_bapl_reproduction"
+  ],
+  "stages": [
+   "bowl_to_stove"
+  ],
+  "grasp_confirm": {
+   "status": "candidate_not_verified",
+   "finger_contact_window": 6,
+   "bowl_lift_min_m": 0.008,
+   "bowl_table_must_clear": true,
+   "motion_speed_gate_m_s": 0.02,
+   "motion_cosine_min": 0.35,
+   "motion_rel_speed_max_m_s": 0.12,
+   "cheese_xy_max_m": 0.03,
+   "cheese_contact_required": true,
+   "not_sufficient": [
+    "gripper_close_command",
+    "small_finger_gap",
+    "single_step_finger_bowl_hit"
+   ],
+   "note": "candidate conditions for this hybrid round only; they are not a verified reliable grasp boundary",
+   "written_before_execution": true
+  },
+  "carry": {
+   "status": "candidate_not_verified",
+   "label": "hybrid/oracle-assisted",
+   "not_claimed": [
+    "pi05_autonomous_transport",
+    "full_lilo_bapl_reproduction"
+   ],
+   "max_bowl_tilt_rad": 0.4,
+   "max_tcp_speed_m_s": 0.45,
+   "max_tcp_accel_m_s2": 12.0,
+   "max_bowl_speed_m_s": 0.45,
+   "max_bowl_angvel_rad_s": 3.0,
+   "hover_above_site_m": 0.08,
+   "upright_lift_m": 0.04,
+   "descend_clearance_m": 0.003,
+   "execute_max_steps": 400,
+   "release_hold_steps": 8,
+   "close_gripper": 1.0,
+   "open_gripper": -1.0,
+   "tilt_check_every_step": true,
+   "planner_time_limit_s": 12.0,
+   "planner_max_nodes": 2600,
+   "corridor_clearance_m": 0.01,
+   "tcp_tol_m": 0.012,
+   "rot_tol_rad": 0.12,
+   "terminal_zone_m": 0.05,
+   "note": "candidate limits for this hybrid round only; they are not a verified loaded-transport envelope",
+   "written_before_execution": true
+  },
+  "note": "planner approach -> geometric rim pinch (bridge_rim_pinch_settle_v1) -> frozen grasp confirm -> planner loaded carry/place/release. Cheese and stove stay on the original pi0.5. Not a pi0.5 bowl grasp."
+ },
+ "kinematics_trace": {
+  "enabled": true,
+  "stages": [
+   "bowl_to_stove"
+  ],
+  "from": "before_connector_end",
+  "through": "stage_end_including_planner_carry",
+  "every_physics_step": true,
+  "fields": [
+   "bowl_pos",
+   "bowl_quat",
+   "bowl_linvel",
+   "bowl_angvel",
+   "bowl_tilt_rad",
+   "tcp_pos",
+   "tcp_rot",
+   "tcp_quat",
+   "qpos",
+   "qvel",
+   "cheese_pos",
+   "cheese_quat",
+   "relative_pos_in_bowl",
+   "relative_rotvec_in_bowl",
+   "cheese_linvel",
+   "cheese_rel_linvel_world",
+   "gripper_opening_m",
+   "gripper_command",
+   "gripper_finger_qpos",
+   "finger_bowl_contact",
+   "bowl_contacts",
+   "raw_action",
+   "clipped_action",
+   "query",
+   "controller"
+  ],
+  "no_extra_env_step": true,
+  "no_action_change": true
+ },
+ "init_list": {
+  "status": "frozen_before_execution",
+  "n": 2,
+  "written_before_execution": true,
+  "entries": [
+   {
+    "run_id": "C_6to1to7_hybrid_init0_v1",
+    "init_index": 0,
+    "digests": {
+     "init_state": "9f4c43a5698506a7c31bbd4726b5cc64ab7734d51466067345f09fd4e591062a",
+     "fixture_layout_local": "3498b0fda66a8bfb30c273f9ab2ad70793d95fcc70cf69042ee857ef598455d7"
+    },
+    "freeze_file": "/home/host/page-dmh/machenta_exp/handoff_arch_lab/runs_lilo/init_state_freeze/frozen.json"
+   },
+   {
+    "run_id": "C_6to1to7_hybrid_init1_v1",
+    "init_index": 1,
+    "digests": {
+     "init_state": "5b66cfc8e4e209babd22b16cc43c98e6a2c1fe7167e1a31a09eeb6c4e1b815a3",
+     "fixture_layout_local": "3498b0fda66a8bfb30c273f9ab2ad70793d95fcc70cf69042ee857ef598455d7"
+    },
+    "freeze_file": "/home/host/page-dmh/machenta_exp/handoff_arch_lab/runs_lilo/init_state_freeze/frozen_init1.json"
+   }
+  ]
+ },
+ "policy_note": "After a supported release the open hand lifts 50 mm. The stove connector then plans from a clear start.",
+ "geometric_bowl_grasp": {
+  "enabled": true,
+  "scheme": "pad_sweep_clearance_v1",
+  "stages": [
+   "bowl_to_stove"
+  ],
+  "require_cheese": true,
+  "controller_owner": "geometric_skill",
+  "not_claimed": [
+   "pi05_autonomous_bowl_grasp",
+   "full_lilo_bapl_reproduction"
+  ],
+  "evidence": [
+   "runs_lilo/r180/calib/calib_bridge_rim_topdown_v1_init0.json",
+   "runs_lilo/r180/calib/calib_bridge_rim_pinch_v1_init0.json"
+  ],
+  "frozen_from": "r183 height rule; r186 nominal 14 mm band instead of the r185 confirmation sample",
+  "descend_steps": 150,
+  "tolerances_m": {
+   "jaw": 0.004,
+   "tangent": 0.004,
+   "vertical": 0.004
+  },
+  "do_not_change": [
+   "rim_selection",
+   "nominal_height_plus_one_measured_cheese_lift",
+   "friction",
+   "controller_gains",
+   "4mm_gate"
+  ],
+  "finger_half_gap_m": 0.014,
+  "tcp_z_up_m": 0.012,
+  "aperture": {
+   "planned_pad_half_gap_m": 0.014,
+   "band_m": 0.001,
+   "center": "nominal_not_confirmation_sample",
+   "tcp_keepout_m": 0.004,
+   "tcp_keepout_applies_to": [
+    "cheese",
+    "table",
+    "stove"
+   ]
+  }
+ },
+ "record_video": "runs_lilo/r186/chains/C_6to1to7_r186_retreat_init0"
+}

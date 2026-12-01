@@ -1,0 +1,30 @@
+{
+ "schema": "success1.r186_attempts.v1",
+ "denominator": 4,
+ "chains": [
+  {
+   "run_id": "C_6to1to7_r186_band_init0",
+   "conjunction": false,
+   "physical_steps": 524,
+   "first_failure": "planner descend: bowl center 20.9 mm below the burner top"
+  },
+  {
+   "run_id": "C_6to1to7_r186_place_init0",
+   "conjunction": false,
+   "physical_steps": 544,
+   "first_failure": "grasp_lost_during_carry after a 1.61 rad yaw command"
+  },
+  {
+   "run_id": "C_6to1to7_r186_level_init0",
+   "conjunction": false,
+   "physical_steps": 655,
+   "first_failure": "turn_on_stove planning_failed:start_in_collision"
+  },
+  {
+   "run_id": "C_6to1to7_r186_retreat_init0",
+   "conjunction": true,
+   "physical_steps": 773,
+   "first_failure": null
+  }
+ ]
+}

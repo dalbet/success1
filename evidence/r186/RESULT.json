@@ -1,0 +1,89 @@
+{
+ "schema": "success1.r186_result.v1",
+ "run_id": "C_6to1to7_r186_retreat_init0",
+ "plan": "configs/r186_plan_6to1to7_retreat.json",
+ "backend": "openpi",
+ "label": "hybrid/oracle-assisted",
+ "not": [
+  "pi05_autonomous_full_chain",
+  "flashrt_success",
+  "full_lilo_bapl_reproduction"
+ ],
+ "roles": {
+  "cheese_to_bowl": "original_pi05",
+  "bowl_grasp": "geometric_skill",
+  "transport_place_release_retreat": "planner",
+  "turn_on_stove": "original_pi05"
+ },
+ "success_rule": "three native goals on one final reading, plus process hold, payload retention and terminal rest. The scene latch is separate.",
+ "final_conjunction_passed": true,
+ "atoms": [
+  {
+   "id": "cheese_in_bowl",
+   "passed": true
+  },
+  {
+   "id": "bowl_on_stove",
+   "passed": true
+  },
+  {
+   "id": "stove_on",
+   "passed": true
+  }
+ ],
+ "prior_objectives_passed": true,
+ "payload_retained_passed": true,
+ "terminal_rest_passed": true,
+ "complete_observation_passed": true,
+ "scene_native_latch": {
+  "latched": false,
+  "covers": [
+   "cheese_in_bowl"
+  ],
+  "covers_composite": false,
+  "required_for_composite": false,
+  "note": "the latch is only evidence for the predicates it covers; it is not asked to prove a conjunction outside that coverage"
+ },
+ "joint_passed_original": false,
+ "joint_anomaly": "latch_missing_while_atoms_hold",
+ "stop_reason": "composite_success",
+ "physical_steps": {
+  "separation": 9,
+  "connector": 373,
+  "aperture": 22,
+  "policy": 90,
+  "geometric_grasp": 127,
+  "transport": 147,
+  "wait": 5,
+  "total": 773,
+  "unaccounted": 0,
+  "reset_settle": 10,
+  "reset_settle_in_total": false
+ },
+ "stages": [
+  {
+   "id": "cheese_to_bowl",
+   "goal_passed": true,
+   "stopped_by": "stage_goal",
+   "policy_actions": 38,
+   "connector_steps": 218,
+   "generations": 8
+  },
+  {
+   "id": "bowl_to_stove",
+   "goal_passed": true,
+   "stopped_by": "stage_goal",
+   "policy_actions": 0,
+   "connector_steps": 110,
+   "generations": 0
+  },
+  {
+   "id": "turn_on_stove",
+   "goal_passed": true,
+   "stopped_by": "stage_goal",
+   "policy_actions": 52,
+   "connector_steps": 45,
+   "generations": 11
+  }
+ ]
+}

@@ -1,0 +1,88 @@
+{
+ "schema": "handoff_arch_lab.init_state_freeze.v1",
+ "declared_at": "hybrid_init1_p1",
+ "source_run": "/home/host/page-dmh/machenta_exp/handoff_arch_lab/runs_lilo/init_state_freeze/hybrid_init1_p1.json",
+ "suite": "libero_goal",
+ "task_id": 6,
+ "init_index": 1,
+ "seed": 0,
+ "settle_steps": 10,
+ "fixture_roots": [
+  "wooden_cabinet_1_main",
+  "flat_stove_1_main",
+  "wine_rack_1_main"
+ ],
+ "init_file": {
+  "path": "/home/host/page-dmh/machenta_exp/handoff_arch_lab/envdeps/b5/libero/libero/init_files/libero_goal/put_the_cream_cheese_in_the_bowl.pruned_init",
+  "sha256": "524de11d240f33b93d5218b1779a1ded1037950fcf865f07d0c0029cc48cf3f5",
+  "index": 1,
+  "n_states": 50,
+  "width": 79,
+  "digest": "42c20ad45d9b36a2218718995f9d16af1c4ebe6d29651b53256b9c0d191ad7f4"
+ },
+ "expected_digests": {
+  "init_state": "5b66cfc8e4e209babd22b16cc43c98e6a2c1fe7167e1a31a09eeb6c4e1b815a3",
+  "fixture_layout_local": "3498b0fda66a8bfb30c273f9ab2ad70793d95fcc70cf69042ee857ef598455d7"
+ },
+ "frozen_fixture_layout": {
+  "wooden_cabinet_1_main": {
+   "pos": [
+    0.031360891,
+    -0.231488067,
+    0.905
+   ],
+   "quat": [
+    0.0,
+    0.0,
+    0.0,
+    1.0
+   ]
+  },
+  "flat_stove_1_main": {
+   "pos": [
+    -0.418257414,
+    0.200404368,
+    0.905
+   ],
+   "quat": [
+    1.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  "wine_rack_1_main": {
+   "pos": [
+    -0.254436865,
+    -0.252599757,
+    0.92
+   ],
+   "quat": [
+    0.0,
+    0.0,
+    0.0,
+    1.0
+   ]
+  }
+ },
+ "expectation_meaning": {
+  "init_state": "robot qpos/qvel + every joint qpos + gripper qpos at 1e-9",
+  "fixture_layout_local": "model.body_pos/body_quat of the declared fixtures"
+ },
+ "excluded_from_digests": [
+  "wall clock",
+  "pid",
+  "reset counters",
+  "service uptime",
+  "camera frames"
+ ],
+ "procedure": [
+  "seed the legacy global np.random with seed, immediately before reset()",
+  "reset() once per chain (a second reset raises)",
+  "set_init_state(init file entry init_index)",
+  "apply the frozen fixture layout to model.body_pos/body_quat",
+  "settle with settle_steps zero actions and an open gripper",
+  "record digests; never compare across stages, a chain resets once"
+ ],
+ "reproduced_by": "scripts/freeze_init_state.py --verify-against <this file>"
+}

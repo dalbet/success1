@@ -1,0 +1,1389 @@
+"""Pinch one measured rim box between the real finger pads.
+
+Geometry was read at the empty-bowl init (runs_lilo/r181/geometry_read.json),
+with no grasp command:
+
+* pad geoms ``gripper0_right_finger1_pad_collision`` and ``finger2`` sit on
+  bodies ``gripper0_right_finger_joint1_tip`` and ``joint2_tip``;
+* their centers are at grip-site ``x = ±0.042 m``, ``z = -0.0036 m``;
+* the box half-extents in the site frame are 4 mm along the jaw (site X),
+  8 mm tangential (site Y) and 8 mm vertical (site Z);
+* both finger joints slide on site X;
+* each top-ring bowl geom is a box about 1.28 x 9.34 x 18.75 mm, and the
+  1.28 mm axis is the wall thickness.
+
+The old gate closed whenever the TCP was within 12 mm of a guessed point.
+This module closes only when the selected wall lies in the open-finger
+sweep and the three axis errors are inside the tolerances below.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Callable
+
+import numpy as np
+
+from . import goals
+from . import grasp_confirm as grasp_mod
+from .boundary import gripper_opening
+from .gripper_hold import (
+    APERTURE_BAND_M,
+    HOLD_CYCLES,
+    PAD_HALF_JOINT_OFFSET_M,
+    PLANNED_PAD_HALF_GAP_M,
+    SETTLE_MAX_STEPS,
+    STALL_SPAN_M,
+    aperture_room,
+    gripper_state,
+    install_absolute_pad_half_gap,
+    in_nominal_band,
+)
+from .motion import servo_toward
+
+SCHEME = "pad_sweep_pinch_v1"
+PAD_NAMES = (
+    "gripper0_right_finger1_pad_collision",
+    "gripper0_right_finger2_pad_collision",
+)
+# Frozen from the geometry read before this calibration moves.
+# Jaw half-thickness of a pad is 4 mm; tangential and vertical halves are 8 mm.
+# The gate is half of that, so a 4 mm miss still leaves pad/wall overlap,
+# and a larger miss is not treated as arrival.
+TOL_JAW_M = 0.004
+TOL_TANGENT_M = 0.004
+TOL_VERTICAL_M = 0.004
+THIN_COS_MIN = 0.94
+BOWL_PUSH_MAX_M = 0.003
+ALIGN_STEPS = 40
+# r181 loaded descent closed 110 mm of a 126 mm gap in 50 steps.
+# The frozen 8-step / 1.5 mm stall test never fired, and the base-frame
+# goal stayed a pure translation of the world goal. The only change is
+# this step cap. Tolerances, pose, and the control law stay as they were.
+DESCEND_STEPS = 150
+CLOSE_STEPS = 24
+LIFT_M = 0.040
+STALL_WINDOW = 8
+STALL_EPS_M = 0.0015
+# Shadow check runs_lilo/r183/hand_clearance.json: the fully open radial
+# pose puts a finger 24 mm into the cheese. Half-gap 14 mm and a 12 mm
+# higher TCP cleared that earlier cheese pose. The r183 post-cheese pose
+# still left finger1 0.59 mm inside the cheese at that height
+# (runs_lilo/r183/pose_check.json). One measured lift, capped so the pad
+# stays on the wall, is applied before the target is frozen.
+LOADED_HALF_GAP_M = 0.014
+LOADED_Z_UP_M = 0.012
+CHEESE_LIFT_MARGIN_M = 0.002
+CHEESE_LIFT_MAX_M = 0.008
+
+
+def _r(values) -> list[float]:
+    return [round(float(v), 6) for v in np.asarray(values).reshape(-1)]
+
+
+def _site(env):
+    model, data = env.model, env.data
+    site = int(model.site_name2id("gripper0_right_grip_site"))
+    pos = np.asarray(data.site_xpos[site], dtype=np.float64).reshape(3)
+    rot = np.asarray(data.site_xmat[site], dtype=np.float64).reshape(3, 3)
+    return pos, rot
+
+
+def _box(env, gid: int) -> dict:
+    model, data = env.model, env.data
+    pos = np.asarray(data.geom_xpos[gid], dtype=np.float64).reshape(3)
+    mat = np.asarray(data.geom_xmat[gid], dtype=np.float64).reshape(3, 3)
+    size = np.asarray(model.geom_size[gid], dtype=np.float64).reshape(3)
+    corners = []
+    for sx in (-1.0, 1.0):
+        for sy in (-1.0, 1.0):
+            for sz in (-1.0, 1.0):
+                corners.append(pos + mat @ (np.array([sx, sy, sz]) * size))
+    thin = int(np.argmin(size))
+    return {
+        "gid": int(gid),
+        "name": model.geom_id2name(gid),
+        "body": model.body_id2name(int(model.geom_bodyid[gid])),
+        "pos": pos,
+        "mat": mat,
+        "size": size,
+        "corners": corners,
+        "thin_axis": mat[:, thin].copy(),
+        "thin_half_m": float(size[thin]),
+    }
+
+
+def _pads(env) -> list[dict]:
+    model = env.model
+    _, rot = _site(env)
+    out = []
+    for name in PAD_NAMES:
+        gid = int(model.geom_name2id(name))
+        box = _box(env, gid)
+        center_site = rot.T @ (box["pos"] - _site(env)[0])
+        halves = []
+        for axis in range(3):
+            extent = 0.0
+            direction = rot[:, axis]
+            for i in range(3):
+                extent += abs(float(np.dot(direction, box["mat"][:, i]))) * float(box["size"][i])
+            halves.append(extent)
+        box["center_site"] = center_site
+        box["half_site_m"] = halves
+        out.append(box)
+    out.sort(key=lambda row: float(row["center_site"][0]))
+    return out
+
+
+def _top_ring(env) -> list[dict]:
+    model, data = env.model, env.data
+    body = int(model.body_name2id("akita_black_bowl_1_main"))
+    rows = []
+    for gid in range(int(model.ngeom)):
+        if int(model.geom_bodyid[gid]) != body:
+            continue
+        if int(model.geom_type[gid]) != 6:
+            continue
+        rows.append(_box(env, gid))
+    if not rows:
+        return []
+    top = max(float(row["pos"][2]) for row in rows)
+    return [row for row in rows if float(row["pos"][2]) >= top - 0.004]
+
+
+def _controller_goal(env) -> dict:
+    part = env.osc_part() if hasattr(env, "osc_part") else None
+    goal = env.osc_goal() if hasattr(env, "osc_goal") else {"available": False}
+    world = None
+    if part is not None and goal.get("available"):
+        origin = np.asarray(part.origin_pos, dtype=np.float64).reshape(3)
+        ori = np.asarray(part.origin_ori, dtype=np.float64).reshape(3, 3)
+        local = np.asarray(goal["goal_pos"], dtype=np.float64).reshape(-1)[:3]
+        world = origin + ori @ local
+    return {
+        "base_frame": goal.get("goal_pos"),
+        "world": None if world is None else _r(world),
+        "available": bool(goal.get("available")),
+    }
+
+
+def _finger_qpos(env) -> list[float] | None:
+    try:
+        return _r(env.gripper_qpos())
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _body_pose(env, name: str) -> dict:
+    pos = goals.body_pos(env, name)
+    quat = goals.body_quat(env, name)
+    return {
+        "pos": None if pos is None else _r(pos),
+        "quat_wxyz": None if quat is None else _r(quat),
+    }
+
+
+def _geom_pos(env, name: str) -> np.ndarray | None:
+    try:
+        gid = int(env.model.geom_name2id(name))
+    except Exception:  # noqa: BLE001
+        return None
+    return np.asarray(env.data.geom_xpos[gid], dtype=np.float64).reshape(3).copy()
+
+
+def _joint_limits(env) -> list[dict]:
+    """Joints sitting on a position limit.  Reads qpos; does not step."""
+    try:
+        model, data = env.model, env.data
+    except Exception:  # noqa: BLE001
+        return []
+    rows = []
+    for jid in range(int(model.njnt)):
+        if not int(model.jnt_limited[jid]):
+            continue
+        adr = int(model.jnt_qposadr[jid])
+        q = float(data.qpos[adr])
+        lo, hi = (float(model.jnt_range[jid][0]), float(model.jnt_range[jid][1]))
+        if q <= lo + 1e-4 or q >= hi - 1e-4:
+            rows.append({
+                "joint": model.joint_id2name(jid),
+                "qpos": round(q, 6),
+                "range": [round(lo, 6), round(hi, 6)],
+            })
+    return rows
+
+
+def _pair_contacts(env) -> list[dict]:
+    """Every live contact that touches the bowl.  Geom names and body names."""
+    model, data = env.model, env.data
+    rows = []
+    for index in range(int(data.ncon)):
+        contact = data.contact[index]
+        g1, g2 = int(contact.geom1), int(contact.geom2)
+        b1 = model.body_id2name(int(model.geom_bodyid[g1])) or ""
+        b2 = model.body_id2name(int(model.geom_bodyid[g2])) or ""
+        if "akita_black_bowl" not in b1 and "akita_black_bowl" not in b2:
+            continue
+        n1 = model.geom_id2name(g1) or ""
+        n2 = model.geom_id2name(g2) or ""
+        other_body = b2 if "akita_black_bowl" in b1 else b1
+        other_geom = n2 if "akita_black_bowl" in b1 else n1
+        counted = other_body.startswith("gripper0_") and (
+            "finger" in other_body or other_body.endswith("_tip") or "pad" in other_body)
+        pad = "pad_collision" in other_geom
+        rows.append({
+            "geoms": [n1, n2],
+            "bodies": [b1, b2],
+            "other_body": other_body,
+            "other_geom": other_geom,
+            "dist_m": round(float(contact.dist), 6),
+            "pos": _r(contact.pos),
+            "official_finger_body": bool(counted),
+            "pad_geom": bool(pad),
+            "contact_force_n": "unknown",
+        })
+    return rows
+
+
+def _robot_contacts(env) -> list[dict]:
+    """Robot contacts with the bowl, cheese, table and stove. Force is unknown
+    unless MuJoCo exposes ``mj_contactForce`` for this contact."""
+    import mujoco
+    model, data = env.model, env.data
+    raw = getattr(model, "_model", model)
+    rows = []
+    for index in range(int(data.ncon)):
+        contact = data.contact[index]
+        g1, g2 = int(contact.geom1), int(contact.geom2)
+        b1 = model.body_id2name(int(model.geom_bodyid[g1])) or ""
+        b2 = model.body_id2name(int(model.geom_bodyid[g2])) or ""
+        n1 = model.geom_id2name(g1) or ""
+        n2 = model.geom_id2name(g2) or ""
+        robot = None
+        if b1.startswith(("gripper0_", "robot0_")):
+            robot, other_b, other_g = (b1, n1), b2, n2
+        elif b2.startswith(("gripper0_", "robot0_")):
+            robot, other_b, other_g = (b2, n2), b1, n1
+        else:
+            continue
+        if not any(tok in other_b or tok in other_g for tok in (
+            "akita_black_bowl", "cream_cheese", "table", "flat_stove")):
+            continue
+        force = "unknown"
+        try:
+            buf = np.zeros(6, dtype=np.float64)
+            mujoco.mj_contactForce(raw, data._data if hasattr(data, "_data") else data, index, buf)
+            force = [round(float(v), 4) for v in buf[:3]]
+        except Exception:  # noqa: BLE001
+            force = "unknown"
+        rows.append({
+            "geoms": [n1, n2],
+            "bodies": [b1, b2],
+            "robot_body": robot[0],
+            "robot_geom": robot[1],
+            "other_body": other_b,
+            "other_geom": other_g,
+            "dist_m": round(float(contact.dist), 6),
+            "pos": _r(contact.pos),
+            "official_finger_body": bool(robot[0].startswith("gripper0_") and (
+                "finger" in robot[0] or robot[0].endswith("_tip") or "pad" in robot[0])),
+            "pad_geom": "pad_collision" in robot[1],
+            "contact_force_n": force,
+        })
+    return rows
+
+
+def _project(points, origin, axis) -> tuple[float, float]:
+    vals = [float(np.dot(np.asarray(p) - origin, axis)) for p in points]
+    return min(vals), max(vals)
+
+
+def sweep_report(env, chosen_name: str) -> dict:
+    """Whether this rim box sits in the gap the open pads will close through."""
+    pads = _pads(env)
+    if len(pads) != 2:
+        return {"ok": False, "reason": "pads_missing"}
+    chosen = None
+    for row in _top_ring(env):
+        if row["name"] == chosen_name:
+            chosen = row
+            break
+    if chosen is None:
+        return {"ok": False, "reason": "chosen_rim_missing", "name": chosen_name}
+    tcp, rot = _site(env)
+    jaw = rot[:, 0].copy()
+    tangent = rot[:, 1].copy()
+    vertical = rot[:, 2].copy()
+    jaw_xy = np.array([jaw[0], jaw[1], 0.0])
+    jaw_norm = float(np.linalg.norm(jaw_xy))
+    thin = chosen["thin_axis"]
+    thin_xy = np.array([thin[0], thin[1], 0.0])
+    thin_norm = float(np.linalg.norm(thin_xy))
+    cosine = None
+    if jaw_norm > 1e-6 and thin_norm > 1e-6:
+        cosine = abs(float(np.dot(jaw_xy / jaw_norm, thin_xy / thin_norm)))
+    # Interval between the inner pad faces along the jaw.
+    c0 = float(pads[0]["center_site"][0])
+    c1 = float(pads[1]["center_site"][0])
+    h0 = float(pads[0]["half_site_m"][0])
+    h1 = float(pads[1]["half_site_m"][0])
+    inner0 = c0 + h0
+    inner1 = c1 - h1
+    box_jaw = _project(chosen["corners"], tcp, jaw)
+    box_tan = _project(chosen["corners"], tcp, tangent)
+    box_vert = _project(chosen["corners"], tcp, vertical)
+    between = box_jaw[1] < inner1 and box_jaw[0] > inner0
+    # Cross-section: the box must meet the pad face, not merely the jaw line.
+    tan_half = float(min(pads[0]["half_site_m"][1], pads[1]["half_site_m"][1]))
+    vert_half = float(min(pads[0]["half_site_m"][2], pads[1]["half_site_m"][2]))
+    pad_z = float(np.mean([pads[0]["center_site"][2], pads[1]["center_site"][2]]))
+    tan_overlap = not (box_tan[1] < -tan_half or box_tan[0] > tan_half)
+    vert_overlap = not (box_vert[1] < pad_z - vert_half or box_vert[0] > pad_z + vert_half)
+    return {
+        "ok": bool(between and tan_overlap and vert_overlap and cosine is not None
+                   and cosine >= THIN_COS_MIN),
+        "between_inner_faces": bool(between),
+        "tangent_overlap": bool(tan_overlap),
+        "vertical_overlap": bool(vert_overlap),
+        "thin_cosine": None if cosine is None else round(float(cosine), 6),
+        "inner_faces_m": [round(inner0, 6), round(inner1, 6)],
+        "box_on_jaw_m": [round(box_jaw[0], 6), round(box_jaw[1], 6)],
+        "box_on_tangent_m": [round(box_tan[0], 6), round(box_tan[1], 6)],
+        "box_on_vertical_m": [round(box_vert[0], 6), round(box_vert[1], 6)],
+        "pad_center_site": [_r(pads[0]["center_site"]), _r(pads[1]["center_site"])],
+        "pad_half_site_m": [pads[0]["half_site_m"], pads[1]["half_site_m"]],
+        "rim": chosen["name"],
+        "rim_pos": _r(chosen["pos"]),
+        "thin_half_m": round(float(chosen["thin_half_m"]), 6),
+    }
+
+
+def _cheese_near_bowl(env) -> bool:
+    cheese = goals.body_pos(env, "cream_cheese_1")
+    bowl = goals.body_pos(env, "akita_black_bowl_1")
+    if cheese is None or bowl is None:
+        return False
+    return float(np.linalg.norm(np.asarray(cheese)[:2] - np.asarray(bowl)[:2])) <= 0.05
+
+
+def _two_rim_candidates(ring, bowl_pos, cheese_pos) -> list[dict]:
+    """The rim farthest from the cheese, and the rim on the opposite side."""
+    bowl_xy = np.asarray(bowl_pos)[:2]
+    cheese_xy = np.asarray(cheese_pos)[:2]
+
+    def away(row) -> float:
+        return float(np.linalg.norm(np.asarray(row["pos"])[:2] - cheese_xy))
+
+    first = max(ring, key=away)
+    first_rad = np.asarray(first["pos"])[:2] - bowl_xy
+    second = min(ring, key=lambda row: float(np.dot(
+        np.asarray(row["pos"])[:2] - bowl_xy, first_rad)))
+    out = [first]
+    if second["name"] != first["name"]:
+        out.append(second)
+    return out
+
+
+def _jaw_frame(row, bowl_pos):
+    thin = np.array([row["thin_axis"][0], row["thin_axis"][1], 0.0])
+    if float(np.linalg.norm(thin)) < 1e-6:
+        return None
+    thin = thin / np.linalg.norm(thin)
+    outward = np.asarray(row["pos"])[:2] - np.asarray(bowl_pos)[:2]
+    if float(np.dot(thin[:2], outward)) < 0.0:
+        thin = -thin
+    z_axis = np.array([0.0, 0.0, -1.0])
+    y_axis = np.cross(z_axis, thin)
+    y_axis = y_axis / max(float(np.linalg.norm(y_axis)), 1e-9)
+    x_axis = np.cross(y_axis, z_axis)
+    rot = np.column_stack([x_axis, y_axis, z_axis])
+    base_z = float(row["pos"][2] - (rot @ np.array([0.0, 0.0, -0.0036]))[2])
+    return thin, rot, base_z
+
+
+def _finger_gap(raw, data, half_gap: float) -> None:
+    import mujoco
+    q_finger = 0.04 * (float(half_gap) / 0.042)
+    for name, sign in (("gripper0_right_finger_joint1", 1.0),
+                       ("gripper0_right_finger_joint2", -1.0)):
+        jid = mujoco.mj_name2id(raw, mujoco.mjtObj.mjOBJ_JOINT, name)
+        data.qpos[int(raw.jnt_qposadr[jid])] = sign * q_finger
+
+
+def _hand_penetrations(raw, data) -> tuple[list[dict], float]:
+    import mujoco
+    bad = []
+    nearest = None
+    for gid in range(int(raw.ngeom)):
+        body = mujoco.mj_id2name(raw, mujoco.mjtObj.mjOBJ_BODY, int(raw.geom_bodyid[gid])) or ""
+        name = mujoco.mj_id2name(raw, mujoco.mjtObj.mjOBJ_GEOM, gid) or ""
+        if not body.startswith(("gripper0_", "robot0_")) or "visual" in name:
+            continue
+        if "collision" not in name and "pad" not in name:
+            continue
+        for oid in range(int(raw.ngeom)):
+            oname = mujoco.mj_id2name(raw, mujoco.mjtObj.mjOBJ_GEOM, oid) or ""
+            obody = mujoco.mj_id2name(raw, mujoco.mjtObj.mjOBJ_BODY, int(raw.geom_bodyid[oid])) or ""
+            if oname.endswith("_g0"):
+                continue
+            if not any(tok in obody or tok in oname for tok in (
+                "cream_cheese", "table", "flat_stove", "akita_black_bowl")):
+                continue
+            dist = float(mujoco.mj_geomDistance(raw, data, gid, oid, 0.05, None))
+            if nearest is None or dist < nearest:
+                nearest = dist
+            if dist < 0.0 and len(bad) < 6:
+                bad.append({"dist_m": round(dist, 5), "robot": name, "other": oname})
+    return bad, float(nearest if nearest is not None else 0.05)
+
+
+def _set_shadow_half_gap(shadow, half_gap: float) -> None:
+    """Shadow fingers only. The live simulator qpos is not written."""
+    import mujoco
+    joint = float(half_gap) - PAD_HALF_JOINT_OFFSET_M
+    raw, data = shadow.raw, shadow.data
+    for name, sign in (("gripper0_right_finger_joint1", 1.0),
+                       ("gripper0_right_finger_joint2", -1.0)):
+        jid = int(mujoco.mj_name2id(raw, mujoco.mjtObj.mjOBJ_JOINT, name))
+        data.qpos[int(raw.jnt_qposadr[jid])] = sign * joint
+
+
+def _envelope_clear(shadow, chosen_name: str) -> dict:
+    """Nominal hand plus the ±1 mm jaw slide and a 4 mm keep-out from cheese, table and stove."""
+    import mujoco
+    raw, data = shadow.raw, shadow.data
+    jaw = np.asarray(data.site_xmat[shadow.eef_site_id], dtype=np.float64).reshape(3, 3)[:, 0]
+    pairs = []
+    nearest = None
+    for gid in range(int(raw.ngeom)):
+        body = mujoco.mj_id2name(raw, mujoco.mjtObj.mjOBJ_BODY, int(raw.geom_bodyid[gid])) or ""
+        name = mujoco.mj_id2name(raw, mujoco.mjtObj.mjOBJ_GEOM, gid) or ""
+        if not body.startswith(("gripper0_", "robot0_")) or "visual" in name:
+            continue
+        if "collision" not in name and "pad" not in name:
+            continue
+        for oid in range(int(raw.ngeom)):
+            oname = mujoco.mj_id2name(raw, mujoco.mjtObj.mjOBJ_GEOM, oid) or ""
+            obody = mujoco.mj_id2name(raw, mujoco.mjtObj.mjOBJ_BODY, int(raw.geom_bodyid[oid])) or ""
+            if oname.endswith("_g0"):
+                continue
+            if not any(tok in obody or tok in oname for tok in (
+                "cream_cheese", "table", "flat_stove", "akita_black_bowl")):
+                continue
+            buf = np.zeros(6, dtype=np.float64)
+            dist = float(mujoco.mj_geomDistance(raw, data, gid, oid, 0.05, buf))
+            if nearest is None or dist < nearest:
+                nearest = dist
+            if dist >= 0.05:
+                continue
+            delta = buf[3:6] - buf[0:3]
+            scale = float(np.linalg.norm(delta))
+            normal = delta / scale if scale > 1e-9 else np.zeros(3)
+            align = abs(float(np.dot(normal, jaw)))
+            if "cream_cheese" in obody or "cream_cheese" in oname:
+                kind, margin = "cheese", TOL_JAW_M
+            elif "table" in obody or "table" in oname or "flat_stove" in obody or "flat_stove" in oname:
+                kind, margin = "support", TOL_JAW_M
+            else:
+                kind, margin = "bowl", 0.0
+            pairs.append((dist, align, margin, kind, name, oname))
+    room = aperture_room([(d, a, m, k) for d, a, m, k, _r, _o in pairs])
+    bad = []
+    for dist, _align, margin, kind, robot, other in pairs:
+        if dist - margin < 0.0 and len(bad) < 6:
+            bad.append({"dist_m": round(dist - margin, 5), "raw_dist_m": round(dist, 5),
+                        "robot": robot, "other": other, "kind": kind})
+    if not room["accepts_full_band"]:
+        for item in room["blocking"]:
+            if len(bad) >= 6:
+                break
+            bad.append({"dist_m": round(item["usable_m"], 5), "robot": "envelope",
+                        "other": item["kind"], "kind": item["kind"]})
+    return {
+        "ok": bool(room["accepts_full_band"] and not any(
+            row["kind"] != "bowl" and row["dist_m"] < 0.0 for row in bad)),
+        "penetrations": [row for row in bad if row["dist_m"] < 0.0 or row.get("robot") == "envelope"][:6],
+        "min_dist_m": float(nearest if nearest is not None else 0.05),
+        "room_m": room["room_m"],
+        "accepts_full_band": room["accepts_full_band"],
+        "cheese_deficit_m": room["cheese_deficit_m"],
+        "band_m": APERTURE_BAND_M,
+    }
+
+
+def _shadow_sweep(shadow, row) -> dict:
+    """Same pad-interval test as ``sweep_report``, on the shadow pose."""
+    raw, data = shadow.raw, shadow.data
+    tcp = np.asarray(data.site_xpos[shadow.eef_site_id], dtype=np.float64).reshape(3)
+    rot = np.asarray(data.site_xmat[shadow.eef_site_id], dtype=np.float64).reshape(3, 3)
+    pads = []
+    for name in PAD_NAMES:
+        gid = int(mujoco_name(raw, name))
+        pos = np.asarray(data.geom_xpos[gid], dtype=np.float64).reshape(3)
+        mat = np.asarray(data.geom_xmat[gid], dtype=np.float64).reshape(3, 3)
+        size = np.asarray(raw.geom_size[gid], dtype=np.float64).reshape(3)
+        center = rot.T @ (pos - tcp)
+        halves = []
+        for axis in range(3):
+            extent = 0.0
+            for i in range(3):
+                extent += abs(float(np.dot(rot[:, axis], mat[:, i]))) * float(size[i])
+            halves.append(extent)
+        pads.append({"center": center, "half": halves})
+    pads.sort(key=lambda item: float(item["center"][0]))
+    jaw, tangent, vertical = rot[:, 0], rot[:, 1], rot[:, 2]
+    corners = row["corners"]
+    box_jaw = _project(corners, tcp, jaw)
+    box_tan = _project(corners, tcp, tangent)
+    box_vert = _project(corners, tcp, vertical)
+    inner0 = float(pads[0]["center"][0]) + float(pads[0]["half"][0])
+    inner1 = float(pads[1]["center"][0]) - float(pads[1]["half"][0])
+    between = box_jaw[1] < inner1 and box_jaw[0] > inner0
+    tan_half = float(min(pads[0]["half"][1], pads[1]["half"][1]))
+    vert_half = float(min(pads[0]["half"][2], pads[1]["half"][2]))
+    pad_z = float(np.mean([pads[0]["center"][2], pads[1]["center"][2]]))
+    tan_overlap = not (box_tan[1] < -tan_half or box_tan[0] > tan_half)
+    vert_overlap = not (box_vert[1] < pad_z - vert_half or box_vert[0] > pad_z + vert_half)
+    return {
+        "ok": bool(between and tan_overlap and vert_overlap),
+        "between_inner_faces": bool(between),
+        "tangent_overlap": bool(tan_overlap),
+        "vertical_overlap": bool(vert_overlap),
+    }
+
+
+def mujoco_name(raw, geom_name: str) -> int:
+    import mujoco
+    return int(mujoco.mj_name2id(raw, mujoco.mjtObj.mjOBJ_GEOM, geom_name))
+
+
+def _open_pose(shadow, row, bowl_pos, z_up: float, seed) -> dict | None:
+    """Place the narrowed hand on the shadow model. Does not touch live qpos."""
+    from .motion import solve_ik
+    framed = _jaw_frame(row, bowl_pos)
+    if framed is None:
+        return None
+    thin, rot, base_z = framed
+    target = np.asarray(row["pos"], dtype=np.float64).copy()
+    target[2] = base_z + float(z_up)
+    ik = solve_ik(shadow, target, rot, seed, max_iter=80, pos_tol=0.002, rot_tol=0.05)
+    # Nominal 14 mm on the shadow only. Live qpos is not written.
+    shadow.set_arm(ik["q"])
+    _set_shadow_half_gap(shadow, PLANNED_PAD_HALF_GAP_M)
+    shadow.forward()
+    envelope = _envelope_clear(shadow, row["name"])
+    sweep = _shadow_sweep(shadow, row)
+    ik_ok = bool(ik.get("ok"))
+    return {
+        "ok": bool(ik_ok and envelope["accepts_full_band"] and sweep["ok"]),
+        "ik_ok": ik_ok,
+        "target_pos": target,
+        "target_rot": rot,
+        "thin_xy": thin,
+        "z_up_m": float(z_up),
+        "pos_error_m": ik.get("pos_error_m"),
+        "penetrations": envelope["penetrations"],
+        "min_dist_m": round(envelope["min_dist_m"], 6),
+        "cheese_deficit_m": envelope["cheese_deficit_m"],
+        "aperture_band_m": APERTURE_BAND_M,
+        "sweep": sweep,
+        "rim": row,
+    }
+
+
+def _clear_row(shadow, row, bowl_pos, seed) -> dict | None:
+    """Nominal height, then one cheese-only lift. No live qpos write."""
+    trial = _open_pose(shadow, row, bowl_pos, LOADED_Z_UP_M, seed)
+    if trial is None or trial["ok"]:
+        return trial
+    deficit = float(trial.get("cheese_deficit_m") or 0.0)
+    cheese_only = deficit > 0.0 and all(
+        str(item.get("kind") or item.get("other")) in ("cheese", "cream_cheese")
+        or "cream_cheese" in str(item.get("other"))
+        for item in (trial.get("penetrations") or []))
+    if cheese_only and 0.0 < deficit <= CHEESE_LIFT_MAX_M:
+        lifted = _open_pose(
+            shadow, row, bowl_pos, LOADED_Z_UP_M + deficit + CHEESE_LIFT_MARGIN_M, seed)
+        if lifted is not None:
+            lifted["nominal_z_up_m"] = LOADED_Z_UP_M
+            lifted["cheese_penetration_m"] = round(deficit, 5)
+            lifted["lift_m"] = round(float(deficit + CHEESE_LIFT_MARGIN_M), 5)
+            return lifted
+    return trial
+
+
+def _clearance_target(env, row, bowl_pos) -> dict | None:
+    """IK the open hand on the shadow model. Live qpos is not written."""
+    from .motion import ShadowModel
+    if _jaw_frame(row, bowl_pos) is None:
+        return None
+    shadow = ShadowModel(env.sim.model)
+    shadow.sync(env.sim.data)
+    return _clear_row(shadow, row, bowl_pos, shadow.get_arm())
+
+
+def _candidate_record(row, trial) -> dict:
+    if trial is None:
+        reason = "jaw_frame_unavailable"
+        ok = False
+        penetrations = []
+        min_dist = None
+        sweep = None
+        ik_ok = False
+        pos_error = None
+    else:
+        penetrations = trial.get("penetrations") or []
+        sweep = trial.get("sweep")
+        ik_ok = bool(trial.get("ik_ok"))
+        min_dist = trial.get("min_dist_m")
+        pos_error = trial.get("pos_error_m")
+        ok = bool(trial.get("ok"))
+        if ok:
+            reason = None
+        elif not ik_ok:
+            reason = "ik_unreachable"
+        elif penetrations:
+            reason = "penetration"
+        elif not (sweep or {}).get("ok"):
+            reason = "pad_sweep_miss"
+        else:
+            reason = "not_clear"
+    return {
+        "name": row["name"],
+        "ok": ok,
+        "reason": reason,
+        "min_dist_m": min_dist,
+        "penetrations": penetrations,
+        "ik_ok": ik_ok,
+        "pos_error_m": pos_error,
+        "z_up_m": None if trial is None else trial.get("z_up_m"),
+        "lift_m": None if trial is None else trial.get("lift_m"),
+        "sweep": sweep,
+        "pos": _r(row["pos"]),
+    }
+
+
+def public_plan(plan: dict) -> dict:
+    """Caller-facing plan. A refusal never carries ``chosen_pos`` or ``target_pos``."""
+    view = {
+        "available": bool(plan.get("available")),
+        "reason": plan.get("reason"),
+        "scheme": plan.get("scheme"),
+        "chosen_rim": plan.get("chosen_rim"),
+        "chosen_body": plan.get("chosen_body"),
+        "thin_half_m": plan.get("thin_half_m"),
+        "alignment_before_yaw": plan.get("alignment_before_yaw"),
+        "candidates": plan.get("candidates") or [],
+        "g25_selected": plan.get("g25_selected"),
+        "pad_center_site_z": plan.get("pad_center_site_z"),
+        "tcp_z_up_m": plan.get("tcp_z_up_m"),
+        "clearance_lift_m": plan.get("clearance_lift_m"),
+        "cheese_penetration_m": plan.get("cheese_penetration_m"),
+        "selection": plan.get("selection"),
+        "min_clearance_m": plan.get("min_clearance_m"),
+        "aperture_tol_m": plan.get("aperture_tol_m"),
+        "planned_pad_half_gap_m": plan.get("planned_pad_half_gap_m"),
+        "confirmed_pad_half_gap_m": plan.get("confirmed_pad_half_gap_m"),
+        "finger_half_gap_m": plan.get("finger_half_gap_m"),
+    }
+    if view["available"]:
+        for key in ("chosen_pos", "target_pos", "tcp_at_plan"):
+            if plan.get(key) is not None:
+                view[key] = _r(plan[key])
+    return view
+
+
+def plan_pinch(env) -> dict:
+    """One target from the live pads and the rim box whose wall faces the jaw."""
+    tcp, rot = _site(env)
+    pads = _pads(env)
+    ring = _top_ring(env)
+    if len(pads) != 2 or not ring:
+        return {"available": False, "reason": "geometry_unreadable"}
+    jaw = rot[:, 0].copy()
+    jaw_xy = np.array([jaw[0], jaw[1], 0.0])
+    if float(np.linalg.norm(jaw_xy)) < 0.2:
+        return {"available": False, "reason": "jaw_not_horizontal", "jaw": _r(jaw)}
+    jaw_xy = jaw_xy / np.linalg.norm(jaw_xy)
+    if _cheese_near_bowl(env):
+        bowl = goals.body_pos(env, "akita_black_bowl_1")
+        cheese = goals.body_pos(env, "cream_cheese_1")
+        checked = []
+        chosen_clear = None
+        for row in _two_rim_candidates(ring, bowl, cheese):
+            trial = _clearance_target(env, row, bowl)
+            if trial is None:
+                continue
+            checked.append(_candidate_record(row, trial))
+            if trial["ok"] and chosen_clear is None:
+                chosen_clear = trial
+        if chosen_clear is None:
+            return {"available": False, "reason": "open_hand_not_clear",
+                    "candidates": checked, "class": "A",
+                    "planned_pad_half_gap_m": PLANNED_PAD_HALF_GAP_M}
+        chosen = chosen_clear["rim"]
+        target = chosen_clear["target_pos"]
+        target_rot = chosen_clear["target_rot"]
+        confirmed_half = abs(float(pads[0]["center_site"][0]) - float(pads[1]["center_site"][0])) / 2.0
+        nearest = float(chosen_clear.get("min_dist_m") or 0.0)
+        aperture_tol = APERTURE_BAND_M
+        return {
+            "available": True,
+            "scheme": "pad_sweep_clearance_v1",
+            "target_pos": target,
+            "target_rot": target_rot,
+            "chosen_rim": chosen["name"],
+            "chosen_body": chosen["body"],
+            "chosen_pos": chosen["pos"].copy(),
+            "thin_half_m": float(chosen["thin_half_m"]),
+            "alignment_before_yaw": None,
+            "candidates": checked,
+            "g25_selected": chosen["name"].endswith("_g25"),
+            "pad_center_site_z": -0.0036,
+            "finger_half_gap_m": LOADED_HALF_GAP_M,
+            "planned_pad_half_gap_m": PLANNED_PAD_HALF_GAP_M,
+            "confirmed_pad_half_gap_m": float(confirmed_half),
+            "min_clearance_m": nearest,
+            "aperture_tol_m": float(aperture_tol),
+            "tcp_z_up_m": chosen_clear.get("z_up_m", LOADED_Z_UP_M),
+            "clearance_lift_m": chosen_clear.get("lift_m"),
+            "cheese_penetration_m": chosen_clear.get("cheese_penetration_m"),
+            "selection": "full_hand_clearance_two_rims",
+            "hand_shape": "measured_finger_qpos",
+            "tolerances": {
+                "jaw_m": TOL_JAW_M,
+                "tangent_m": TOL_TANGENT_M,
+                "vertical_m": TOL_VERTICAL_M,
+                "thin_cosine_min": THIN_COS_MIN,
+                "bowl_push_max_m": BOWL_PUSH_MAX_M,
+                "align_steps": ALIGN_STEPS,
+                "descend_steps": DESCEND_STEPS,
+                "close_steps": CLOSE_STEPS,
+                "stall_window": STALL_WINDOW,
+                "stall_eps_m": STALL_EPS_M,
+                "finger_half_gap_m": LOADED_HALF_GAP_M,
+                "tcp_z_up_m": LOADED_Z_UP_M,
+                "aperture_tol_m": float(aperture_tol),
+                "aperture_center_m": PLANNED_PAD_HALF_GAP_M,
+                "source": "nominal 14 mm plus the 1 mm band, checked as a jaw-slide envelope",
+            },
+            "tcp_at_plan": tcp.copy(),
+            "pads": [
+                {"name": row["name"], "body": row["body"], "pos": row["pos"].copy(),
+                 "half_site_m": row["half_site_m"], "corners": row["corners"]}
+                for row in pads
+            ],
+            "rim_corners": chosen["corners"],
+        }
+    ranked = []
+    for row in ring:
+        thin = row["thin_axis"]
+        thin_xy = np.array([thin[0], thin[1], 0.0])
+        norm = float(np.linalg.norm(thin_xy))
+        if norm < 1e-6:
+            continue
+        thin_xy = thin_xy / norm
+        cosine = abs(float(np.dot(jaw_xy, thin_xy)))
+        ranked.append((cosine, row, thin_xy))
+    if not ranked:
+        return {"available": False, "reason": "no_radial_rim_box"}
+    ranked.sort(key=lambda item: item[0], reverse=True)
+    cosine, chosen, thin_xy = ranked[0]
+    sign = 1.0 if float(np.dot(jaw_xy, thin_xy)) >= 0.0 else -1.0
+    x_axis = sign * thin_xy
+    z_axis = np.array([0.0, 0.0, -1.0])
+    if float(np.dot(rot[:, 2], z_axis)) < 0.0:
+        z_axis = -z_axis
+    y_axis = np.cross(z_axis, x_axis)
+    y_axis = y_axis / max(float(np.linalg.norm(y_axis)), 1e-9)
+    x_axis = np.cross(y_axis, z_axis)
+    target_rot = np.column_stack([x_axis, y_axis, z_axis])
+    pad_z = float(np.mean([pads[0]["center_site"][2], pads[1]["center_site"][2]]))
+    pad_offset = target_rot @ np.array([0.0, 0.0, pad_z])
+    target = chosen["pos"].copy()
+    target[2] = float(chosen["pos"][2] - pad_offset[2])
+    # g25 is not selected by name.  It is used only if it wins this cosine.
+    return {
+        "available": True,
+        "scheme": SCHEME,
+        "target_pos": target,
+        "target_rot": target_rot,
+        "chosen_rim": chosen["name"],
+        "chosen_body": chosen["body"],
+        "chosen_pos": chosen["pos"].copy(),
+        "thin_half_m": float(chosen["thin_half_m"]),
+        "alignment_before_yaw": round(float(cosine), 6),
+        "candidates": [
+            {"name": row["name"], "cosine": round(float(score), 6),
+             "pos": _r(row["pos"])}
+            for score, row, _ in ranked[:6]
+        ],
+        "g25_selected": chosen["name"].endswith("_g25"),
+        "pad_center_site_z": round(pad_z, 6),
+        "tolerances": {
+            "jaw_m": TOL_JAW_M,
+            "tangent_m": TOL_TANGENT_M,
+            "vertical_m": TOL_VERTICAL_M,
+            "thin_cosine_min": THIN_COS_MIN,
+            "bowl_push_max_m": BOWL_PUSH_MAX_M,
+            "align_steps": ALIGN_STEPS,
+            "descend_steps": DESCEND_STEPS,
+            "close_steps": CLOSE_STEPS,
+            "stall_window": STALL_WINDOW,
+            "stall_eps_m": STALL_EPS_M,
+            "source": "runs_lilo/r181/geometry_read.json",
+        },
+        "tcp_at_plan": tcp.copy(),
+        "pads": [
+            {"name": row["name"], "body": row["body"], "pos": row["pos"].copy(),
+             "half_site_m": row["half_site_m"], "corners": row["corners"]}
+            for row in pads
+        ],
+        "rim_corners": chosen["corners"],
+    }
+
+
+def _axis_errors(env, target_pos, target_rot) -> dict:
+    tcp, rot = _site(env)
+    delta = tcp - np.asarray(target_pos, dtype=np.float64).reshape(3)
+    jaw = np.asarray(target_rot, dtype=np.float64).reshape(3, 3)[:, 0]
+    tangent = np.asarray(target_rot, dtype=np.float64).reshape(3, 3)[:, 1]
+    vertical = np.array([0.0, 0.0, 1.0])
+    errors = {
+        "jaw_m": abs(float(np.dot(delta, jaw))),
+        "tangent_m": abs(float(np.dot(delta, tangent))),
+        "vertical_m": abs(float(delta[2])),
+        "tcp": tcp.copy(),
+        "site_x_dot_target_x": float(np.dot(rot[:, 0], jaw)),
+    }
+    errors["within"] = bool(
+        errors["jaw_m"] <= TOL_JAW_M
+        and errors["tangent_m"] <= TOL_TANGENT_M
+        and errors["vertical_m"] <= TOL_VERTICAL_M
+        and errors["site_x_dot_target_x"] >= THIN_COS_MIN)
+    return errors
+
+
+def _snapshot(env, phase: str, extra: dict | None = None) -> dict:
+    tcp, _ = _site(env)
+    contacts = _pair_contacts(env)
+    out = {
+        "phase": phase,
+        "tcp": _r(tcp),
+        "controller_goal": _controller_goal(env),
+        "finger_qpos": _finger_qpos(env),
+        "gripper_opening_m": gripper_opening(env),
+        "sim_action_count": int(getattr(env, "sim_action_count", -1)),
+        "contacts": contacts,
+        "pad_bowl_contacts": [row for row in contacts if row["pad_geom"]],
+        "official_finger_contacts": [row for row in contacts if row["official_finger_body"]],
+    }
+    if extra:
+        out.update(extra)
+    return out
+
+
+def _classify(arrived: bool, closed: bool, pad_contact: bool, official: bool,
+              raw_pad: int, sweep_ok: bool) -> str:
+    if raw_pad > 0 and not official:
+        return "D"
+    if not arrived:
+        return "A" if not sweep_ok else "B"
+    if not closed:
+        return "A"
+    if not pad_contact:
+        return "C"
+    return "ok"
+
+
+def _pad_aperture(env) -> dict:
+    pads = _pads(env)
+    if len(pads) != 2:
+        return {"available": False, "pad_half_gap_m": None, "pad_center_distance_m": None,
+                "pad_world_pos": []}
+    half = abs(float(pads[0]["center_site"][0]) - float(pads[1]["center_site"][0])) / 2.0
+    distance = float(np.linalg.norm(pads[0]["pos"] - pads[1]["pos"]))
+    return {
+        "available": True,
+        "pad_half_gap_m": round(half, 6),
+        "pad_center_distance_m": round(distance, 6),
+        "pad_world_pos": [_r(pads[0]["pos"]), _r(pads[1]["pos"])],
+        "definition": "pad_half_gap_m is half the grip-site-X pad separation; "
+                      "pad_center_distance_m is the world distance; neither is |q1|+|q2|",
+    }
+
+
+def _aperture_row(env, index: int, action, step, installed: dict) -> dict:
+    state = gripper_state(env)
+    aperture = _pad_aperture(env)
+    half = aperture.get("pad_half_gap_m")
+    error = None if half is None else round(float(half) - PLANNED_PAD_HALF_GAP_M, 6)
+    pos_now, _ = env.tcp_pose()
+    return {
+        "i": index,
+        "phase": "aperture",
+        "action": [float(v) for v in action],
+        "tcp": [float(v) for v in np.asarray(pos_now).reshape(3)],
+        "sim_action_count": step.get("sim_action_count"),
+        "gripper_input": float(action[6]),
+        "aperture_target": {
+            "pad_half_gap_m": PLANNED_PAD_HALF_GAP_M,
+            "internal_action": installed.get("internal_action"),
+            "actuator_ctrl_m": installed.get("actuator_ctrl_m"),
+        },
+        "error_m": error,
+        "gripper_state": state,
+        "pad_aperture": aperture,
+        "robot_object_contacts": _robot_contacts(env),
+        "planned_pad_half_gap_m": PLANNED_PAD_HALF_GAP_M,
+        "controller_owner": "geometric_skill",
+    }
+
+
+def _internal_held(state: dict, installed: dict) -> bool:
+    current = state.get("internal_action")
+    target = installed.get("internal_action")
+    if not isinstance(current, list) or not isinstance(target, list):
+        return False
+    if len(current) != len(target):
+        return False
+    return all(abs(float(a) - float(b)) <= 1e-6 for a, b in zip(current, target))
+
+
+def _establish_aperture(env) -> dict:
+    """Set the absolute 14 mm actuator target and wait until the measured gap holds.
+
+    The arm action stays zero. Gripper input stays zero after the target is
+    installed, so format_action does not take another sign step. Live qpos is
+    not written. Confirmation requires HOLD_CYCLES consecutive samples inside
+    the 1 mm band with qpos tracking ctrl. Passing through the band is not enough.
+    """
+    installed = install_absolute_pad_half_gap(env, PLANNED_PAD_HALF_GAP_M)
+    trace = []
+    confirmed = False
+    reason = None
+    hold = 0
+    window: list[float] = []
+    if not installed.get("installed"):
+        reason = installed.get("reason") or "aperture_target_unreachable"
+    else:
+        _tag_phase(env, "aperture")
+        for index in range(SETTLE_MAX_STEPS):
+            action = np.zeros(7, dtype=np.float64)
+            step = env.step(action)
+            row = _aperture_row(env, index, action, step, installed)
+            trace.append(row)
+            state = row["gripper_state"]
+            half = (row["pad_aperture"] or {}).get("pad_half_gap_m")
+            if not state.get("available") or half is None:
+                reason = "aperture_unreadable"
+                break
+            if not _internal_held(state, installed):
+                reason = "aperture_target_overwritten"
+                break
+            error = float(half) - PLANNED_PAD_HALF_GAP_M
+            window.append(float(half))
+            if len(window) > STALL_WINDOW:
+                window.pop(0)
+            if (len(window) == STALL_WINDOW
+                    and abs(window[-1] - window[0]) < STALL_SPAN_M
+                    and abs(error) > APERTURE_BAND_M):
+                reason = "aperture_stall"
+                break
+            if abs(error) <= APERTURE_BAND_M and state.get("qpos_tracks_ctrl"):
+                hold += 1
+                if hold >= HOLD_CYCLES:
+                    confirmed = True
+                    reason = None
+                    break
+            else:
+                hold = 0
+        else:
+            reason = "aperture_timeout"
+    final_state = gripper_state(env)
+    final_aperture = _pad_aperture(env)
+    return {
+        "confirmed": bool(confirmed),
+        "reason": reason,
+        "planned_pad_half_gap_m": PLANNED_PAD_HALF_GAP_M,
+        "measured_pad_half_gap_m": final_aperture.get("pad_half_gap_m"),
+        "error_m": None if final_aperture.get("pad_half_gap_m") is None else round(
+            float(final_aperture["pad_half_gap_m"]) - PLANNED_PAD_HALF_GAP_M, 6),
+        "band_m": APERTURE_BAND_M,
+        "hold_cycles_required": HOLD_CYCLES,
+        "hold_cycles": hold,
+        "settle_max_steps": SETTLE_MAX_STEPS,
+        "steps": len(trace),
+        "installed": installed,
+        "trace": trace,
+        "gripper_state": final_state,
+        "pad_aperture": final_aperture,
+        "controller_owner": "geometric_skill",
+    }
+
+
+def _tag_phase(env, phase: str) -> None:
+    ctx = getattr(env, "step_context", None)
+    if isinstance(ctx, dict):
+        ctx["phase"] = phase
+        ctx["controller_owner"] = "geometric_skill"
+
+
+def execute_pinch(env, *, require_cheese: bool, rest_z: float,
+                  on_phase: Callable[[str, dict], None] | None = None) -> dict:
+    """Confirm the measured aperture, then align and descend only if that shape is clear."""
+    bowl0 = goals.body_pos(env, "akita_black_bowl_1")
+    established = _establish_aperture(env) if require_cheese else None
+    plan = plan_pinch(env) if established is None or established.get("confirmed") else {
+        "available": False, "reason": "aperture_not_confirmed", "candidates": []}
+    plan_view = public_plan(plan)
+    out: dict[str, Any] = {
+        "scheme": SCHEME,
+        "controller_owner": "geometric_skill",
+        "require_cheese": bool(require_cheese),
+        "rest_z": float(rest_z),
+        "bowl_contents": "empty" if not require_cheese else "loaded",
+        "plan": plan_view,
+        "aperture_establish": established,
+        "tolerances_frozen_before_motion": plan.get("tolerances"),
+    }
+    if not plan.get("available"):
+        out["motion_trace"] = [] if established is None else list(established.get("trace") or [])
+        if established is not None and on_phase is not None and established.get("trace"):
+            why = established.get("reason") or "aperture_attempt"
+            frame = "aperture_timeout" if why in ("aperture_timeout", "aperture_stall") else "aperture_attempt"
+            on_phase(frame, {"tcp": established["trace"][-1].get("tcp"),
+                             "phase": frame, "reason": why,
+                             "error_m": established.get("error_m")})
+        out.update(ok=False, closed=False, lifted=False, failure_class="A",
+                   reason=plan.get("reason"), grasp_confirmed=False,
+                   held_confirmed=False, payload_ready=False)
+        return out
+    target = np.asarray(plan["target_pos"], dtype=np.float64).reshape(3)
+    target_rot = np.asarray(plan["target_rot"], dtype=np.float64).reshape(3, 3)
+    hover = target.copy()
+    hover[2] = max(float(plan["tcp_at_plan"][2]), float(target[2]) + 0.03)
+
+    def phase(name, **extra):
+        snap = _snapshot(env, name, extra or None)
+        out.setdefault("phases", {})[name] = snap
+        if on_phase is not None:
+            on_phase(name, snap)
+
+    phase("before_motion", computed_target=_r(target), chosen=plan["chosen_rim"])
+    frozen_target = target.copy()
+    frozen_rim = np.asarray(plan["chosen_pos"], dtype=np.float64).reshape(3).copy()
+    chosen_name = str(plan["chosen_rim"])
+    trace: list[dict] = []
+    seen_contact = {"hit": False}
+    prev_tcp: np.ndarray | None = None
+    prev_goal: np.ndarray | None = None
+    dt = float(env.control_timestep() or 0.05)
+    out["events"] = [{
+        "event": "target_frozen",
+        "chosen_rim": chosen_name,
+        "target_tcp": _r(frozen_target),
+        "rim_pos": _r(frozen_rim),
+        "descend_steps_cap": DESCEND_STEPS,
+        "stall_window": STALL_WINDOW,
+        "stall_eps_m": STALL_EPS_M,
+        "tolerances_m": [TOL_JAW_M, TOL_TANGENT_M, TOL_VERTICAL_M],
+    }]
+
+    def record(phase_name: str):
+        def _log(row: dict) -> None:
+            nonlocal prev_tcp, prev_goal
+            goal = _controller_goal(env)
+            tcp = np.asarray(row["tcp"], dtype=np.float64).reshape(3)
+            tcp_vel = None if prev_tcp is None else _r((tcp - prev_tcp) / dt)
+            goal_w = None if goal.get("world") is None else np.asarray(goal["world"], dtype=np.float64)
+            goal_vel = None
+            if goal_w is not None and prev_goal is not None:
+                goal_vel = _r((goal_w - prev_goal) / dt)
+            contacts = _robot_contacts(env)
+            axis = _axis_errors(env, frozen_target, target_rot)
+            if phase_name == "descend" and not seen_contact["hit"] and contacts:
+                seen_contact["hit"] = True
+                phase("first_contact", n_contacts=len(contacts))
+            trace.append({
+                "phase": phase_name,
+                "i": row.get("i"),
+                "sim_action_count": row.get("sim_action_count"),
+                "target_tcp": _r(frozen_target),
+                "tcp": _r(tcp),
+                "axis_error_m": {
+                    "jaw_m": round(float(axis["jaw_m"]), 6),
+                    "tangent_m": round(float(axis["tangent_m"]), 6),
+                    "vertical_m": round(float(axis["vertical_m"]), 6),
+                    "site_x_dot_target_x": round(float(axis["site_x_dot_target_x"]), 6),
+                },
+                "action": row.get("action"),
+                "controller_goal": goal,
+                "tcp_vel_m_s": tcp_vel,
+                "controller_goal_vel_m_s": goal_vel,
+                "finger_qpos": _finger_qpos(env),
+                "gripper_input": None if row.get("action") is None else float(row["action"][6]),
+                "gripper_state": gripper_state(env),
+                "pad_aperture": _pad_aperture(env),
+                "planned_pad_half_gap_m": plan.get("planned_pad_half_gap_m", PLANNED_PAD_HALF_GAP_M),
+                "confirmed_pad_half_gap_m": plan.get("confirmed_pad_half_gap_m"),
+                "aperture_tol_m": plan.get("aperture_tol_m"),
+                "finger_bowl_contacts": [
+                    row_c for row_c in contacts
+                    if row_c["official_finger_body"] or row_c["pad_geom"]
+                ],
+                "robot_object_contacts": contacts,
+                "forbidden_gripper_contacts": [
+                    row_c for row_c in contacts
+                    if str(row_c.get("robot_body", "")).startswith(("gripper0_", "robot0_"))
+                    and "pad" not in str(row_c.get("robot_geom", ""))
+                ],
+                "joint_limits": _joint_limits(env),
+                "bowl": _body_pose(env, "akita_black_bowl_1"),
+                "cheese": _body_pose(env, "cream_cheese_1"),
+            })
+            prev_tcp = tcp.copy()
+            if goal_w is not None:
+                prev_goal = goal_w.copy()
+        return _log
+
+    def abort_if_drift(_row: dict) -> str | None:
+        bowl_now = goals.body_pos(env, "akita_black_bowl_1")
+        if bowl0 is not None and bowl_now is not None:
+            shift = float(np.linalg.norm(np.asarray(bowl_now)[:2] - np.asarray(bowl0)[:2]))
+            if shift > BOWL_PUSH_MAX_M:
+                return "bowl_pushed"
+        rim_now = _geom_pos(env, chosen_name)
+        if rim_now is not None and float(np.linalg.norm(rim_now - frozen_rim)) > BOWL_PUSH_MAX_M:
+            return "target_geom_drift"
+        return None
+
+    if established is not None:
+        trace.extend(established.get("trace") or [])
+        phase("aperture_confirmed", measured_pad_half_gap_m=established.get("measured_pad_half_gap_m"),
+              planned_pad_half_gap_m=PLANNED_PAD_HALF_GAP_M,
+              aperture_tol_m=plan.get("aperture_tol_m"),
+              confirmed_pad_half_gap_m=plan.get("confirmed_pad_half_gap_m"))
+    guard = {
+        "installed": (established or {}).get("installed") or {},
+        "recovery_used": False,
+        "recovering": False,
+        "recovery_left": 0,
+    }
+
+    def gripper_fn():
+        if not require_cheese:
+            return -1.0, True, None
+        state = gripper_state(env)
+        aperture = _pad_aperture(env)
+        half = aperture.get("pad_half_gap_m")
+        if not state.get("available") or half is None:
+            return 0.0, False, "aperture_unreadable"
+        if guard["installed"] and not _internal_held(state, guard["installed"]):
+            return 0.0, False, "aperture_target_overwritten"
+        if in_nominal_band(float(half)):
+            guard["recovering"] = False
+            return 0.0, True, None
+        if guard["recovery_used"] and not guard["recovering"]:
+            return 0.0, False, "aperture_drift"
+        if not guard["recovering"]:
+            bowl_now = goals.body_pos(env, "akita_black_bowl_1")
+            shifted = False
+            if bowl0 is not None and bowl_now is not None:
+                shifted = float(np.linalg.norm(
+                    np.asarray(bowl_now)[:2] - np.asarray(bowl0)[:2])) > BOWL_PUSH_MAX_M
+            forbidden = [row for row in _robot_contacts(env) if not row.get("pad_geom")]
+            if shifted or forbidden or not _cheese_near_bowl(env):
+                return 0.0, False, "aperture_drift"
+            install_absolute_pad_half_gap(env, PLANNED_PAD_HALF_GAP_M)
+            guard["recovering"] = True
+            guard["recovery_used"] = True
+            guard["recovery_left"] = 30
+            _tag_phase(env, "aperture_recovery")
+        guard["recovery_left"] -= 1
+        if guard["recovery_left"] < 0:
+            guard["recovering"] = False
+            return 0.0, False, "aperture_drift"
+        return 0.0, False, None
+
+    _tag_phase(env, "align")
+    align = servo_toward(
+        env, hover, target_rot, gripper=0.0, max_steps=ALIGN_STEPS,
+        pos_tol_m=TOL_JAW_M, rot_tol_rad=0.08,
+        stall_window=STALL_WINDOW, stall_eps_m=STALL_EPS_M,
+        log=record("align"), abort_fn=abort_if_drift, gripper_fn=gripper_fn)
+    phase("aligned_open", servo_reason=align.get("reason"), servo_steps=align.get("steps"))
+    stop_reasons = {"bowl_pushed", "target_geom_drift", "aperture_drift",
+                    "aperture_unreadable", "aperture_target_overwritten"}
+    stopped = align.get("reason") in stop_reasons
+    if stopped:
+        descend = {"reason": align.get("reason"), "steps": 0, "ok": False}
+    else:
+        _tag_phase(env, "descend")
+        descend = servo_toward(
+            env, frozen_target, target_rot, gripper=0.0, max_steps=DESCEND_STEPS,
+            pos_tol_m=TOL_VERTICAL_M, rot_tol_rad=0.08,
+            stall_window=STALL_WINDOW, stall_eps_m=STALL_EPS_M,
+            log=record("descend"), abort_fn=abort_if_drift, gripper_fn=gripper_fn)
+    errors = _axis_errors(env, target, target_rot)
+    sweep = sweep_report(env, plan["chosen_rim"])
+    bowl1 = goals.body_pos(env, "akita_black_bowl_1")
+    pushed = None
+    if bowl0 is not None and bowl1 is not None:
+        pushed = float(np.linalg.norm(np.asarray(bowl1)[:2] - np.asarray(bowl0)[:2]))
+    push_ok = pushed is not None and pushed <= BOWL_PUSH_MAX_M
+    aborted = descend.get("reason") in stop_reasons or align.get("reason") in stop_reasons
+    arrived = bool(errors["within"] and sweep.get("ok") and push_ok and not aborted)
+    out["motion_trace"] = trace
+    out["descend"] = {
+        "align_reason": align.get("reason"),
+        "align_steps": align.get("steps"),
+        "reason": descend.get("reason"),
+        "steps": descend.get("steps"),
+        "errors": {k: (round(v, 6) if isinstance(v, float) else _r(v) if k == "tcp" else v)
+                   for k, v in errors.items()},
+        "sweep": sweep,
+        "bowl_xy_shift_m": None if pushed is None else round(pushed, 6),
+        "push_ok": bool(push_ok),
+        "aborted": bool(aborted),
+        "stall_window": STALL_WINDOW,
+        "stall_eps_m": STALL_EPS_M,
+        "descend_steps_cap": DESCEND_STEPS,
+    }
+    out["arrived"] = arrived
+    if arrived:
+        out["events"].append({"event": "arrived", "sim_action_count": int(getattr(env, "sim_action_count", -1))})
+    phase("before_close", arrived=arrived, sweep_ok=sweep.get("ok"),
+          computed_target=_r(frozen_target), errors=out["descend"]["errors"])
+    if not arrived:
+        if aborted:
+            failure = "A"
+            reason = str(descend.get("reason") if descend.get("reason") in stop_reasons
+                         else align.get("reason"))
+        elif not errors["within"]:
+            failure = "B"
+            reason = "control_short_of_frozen_tolerance"
+        elif not push_ok:
+            failure = "A"
+            reason = "bowl_pushed_before_close"
+        else:
+            failure = "A"
+            reason = "wall_not_in_pad_sweep"
+        out.update(ok=False, closed=False, lifted=False, failure_class=failure,
+                   reason=reason, grasp_confirmed=False,
+                   held_confirmed=False, payload_ready=False)
+        return out
+
+    tracker = grasp_mod.GraspConfirmTracker(rest_z=rest_z)
+
+    def watch(phase_name: str):
+        sink = record(phase_name)
+
+        def _log(row):
+            sink(row)
+            cmd = float(row.get("action", [0] * 7)[6]) if row.get("action") is not None else 1.0
+            tracker.observe(env, gripper_command=cmd, dt_s=dt)
+        return _log
+
+    _tag_phase(env, "close")
+    close = servo_toward(
+        env, frozen_target, target_rot, gripper=1.0, max_steps=CLOSE_STEPS,
+        stop_when_reached=False, pos_tol_m=0.004, log=watch("close"))
+    contacts = _pair_contacts(env)
+    official = grasp_mod.bowl_contact_pairs(env)
+    pad_hits = [row for row in contacts if row["pad_geom"]]
+    out["closed"] = True
+    out["close"] = {
+        "steps": close.get("steps"),
+        "reason": close.get("reason"),
+        "gripper_command": 1.0,
+        "gripper_opening_m": gripper_opening(env),
+        "finger_qpos": _finger_qpos(env),
+        "controller_goal": _controller_goal(env),
+        "pad_bowl_contacts": pad_hits,
+        "official_finger_bowl": official.get("finger_bowl_from_pairs"),
+        "controller_owner": "geometric_skill",
+    }
+    out["events"].append({"event": "closed", "sim_action_count": int(getattr(env, "sim_action_count", -1))})
+    phase("after_close")
+    if not pad_hits:
+        failure = _classify(True, True, False, bool(official.get("finger_bowl_from_pairs")),
+                            len(pad_hits), True)
+        # Open and leave the bowl.  A second close is not attempted here:
+        # the sweep was already true, so another squeeze is not new geometry.
+        servo_toward(env, target + np.array([0.0, 0.0, 0.02]), target_rot,
+                     gripper=-1.0, max_steps=16, pos_tol_m=0.008)
+        out.update(ok=False, lifted=False, failure_class=failure or "C",
+                   reason="close_without_pad_bowl_contact", grasp_confirmed=False,
+                   held_confirmed=False, payload_ready=False,
+                   retreat_after_failed_close=True)
+        return out
+
+    lift_pos = frozen_target + np.array([0.0, 0.0, LIFT_M])
+    _tag_phase(env, "lift")
+    lift = servo_toward(env, lift_pos, target_rot, gripper=1.0, max_steps=30,
+                        pos_tol_m=0.008, stop_when_reached=True, log=watch("lift"))
+    out["events"].append({"event": "lift", "sim_action_count": int(getattr(env, "sim_action_count", -1))})
+    _tag_phase(env, "hold")
+    hold = servo_toward(env, lift_pos, target_rot, gripper=1.0, max_steps=12,
+                        stop_when_reached=False, pos_tol_m=0.015, log=watch("hold"))
+    phase("test_lift")
+    bowl = goals.body_pos(env, "akita_black_bowl_1")
+    lifted = bowl is not None and float(bowl[2]) >= float(rest_z) + 0.008
+    table = grasp_mod.bowl_contact_pairs(env).get("bowl_table_contact")
+    finger = bool(grasp_mod.bowl_contact_pairs(env).get("finger_bowl_from_pairs"))
+    payload = goals.payload_state(env)
+    cheese_ok = True
+    if require_cheese:
+        cheese_ok = bool(payload.get("contact")) and payload.get("xy_offset_m") is not None \
+            and float(payload["xy_offset_m"]) <= float(goals.ON_XY_TOL_M)
+    reading = tracker.confirmed_at or (tracker.history[-1] if tracker.history else {})
+    # Empty-bowl calibration cannot satisfy the cheese clauses.  Those stay
+    # in the official reading.  geometry_pass uses the other frozen clauses.
+    cheese_fails = {"cheese_not_in_contact", "cheese_xy_beyond_30mm", "cheese_xy_unavailable"}
+    official_fails = [item for item in (reading.get("failed") or []) if item not in cheese_fails]
+    geometry_pass = bool(lifted and finger and table is False and not official_fails and cheese_ok)
+    held_window = any(
+        not [item for item in (row.get("failed") or []) if item not in cheese_fails]
+        for row in tracker.history)
+    pad_names = {row["other_geom"] for row in _pair_contacts(env) if row.get("pad_geom")}
+    bilateral = all(name in pad_names for name in PAD_NAMES)
+    # Cheese clauses stay in the official reading.  They do not fail the hold.
+    held_confirmed = bool(held_window and bilateral)
+    xy = payload.get("xy_offset_m")
+    payload_ready = bool(payload.get("contact")) and xy is not None \
+        and float(xy) <= float(goals.ON_XY_TOL_M)
+    loaded_confirm = bool(held_confirmed and payload_ready)
+    if held_confirmed and require_cheese and not payload_ready:
+        hold_reason = "payload_not_ready"
+    elif held_confirmed:
+        hold_reason = None
+    else:
+        hold_reason = "lift_did_not_hold_grasp"
+    out["events"].append({
+        "event": "hold_check",
+        "held_confirmed": held_confirmed,
+        "payload_ready": payload_ready,
+        "bilateral_pad_contact": bilateral,
+        "sim_action_count": int(getattr(env, "sim_action_count", -1)),
+    })
+    out.update({
+        "lift": {"steps": lift.get("steps"), "reason": lift.get("reason"),
+                 "hold_steps": hold.get("steps"), "planner": "servo_toward"},
+        "lifted": bool(lifted),
+        "finger_bowl_contact": finger,
+        "bilateral_pad_contact": bilateral,
+        "bowl_table_contact": table,
+        "cheese_retained": cheese_ok if require_cheese else None,
+        "held_confirmed": held_confirmed,
+        "payload_ready": payload_ready,
+        "grasp_confirmed": loaded_confirm if require_cheese else False,
+        "empty_bowl_does_not_claim_loaded_confirm": not require_cheese,
+        "confirm_failed": reading.get("failed"),
+        "geometry_pass": geometry_pass,
+        "ok": loaded_confirm if require_cheese else geometry_pass,
+        "failure_class": None if (loaded_confirm if require_cheese else geometry_pass) else "C",
+        "reason": hold_reason if require_cheese else (None if geometry_pass else "lift_did_not_hold_grasp"),
+        "bowl_z": None if bowl is None else float(bowl[2]),
+        "confirm_samples": len(tracker.history),
+    })
+    return out
