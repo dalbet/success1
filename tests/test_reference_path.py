@@ -1,0 +1,174 @@
+"""Reference-path contract. A clear joint path is not a plan for a different target."""
+
+import unittest
+
+import numpy as np
+
+from lilo_bapl import motion
+
+
+class _Arm:
+    def __init__(self):
+        self.q = np.zeros(7)
+        self.joint_low = np.full(7, -3.0)
+        self.joint_high = np.full(7, 3.0)
+
+    def set_arm(self, q):
+        self.q = np.asarray(q, dtype=np.float64).copy()
+
+    def get_arm(self):
+        return self.q.copy()
+
+    def forward(self):
+        return None
+
+    def site_pose(self):
+        return self.q[:3].copy(), np.eye(3)
+
+    def jacobian(self):
+        jac = np.zeros((6, 7))
+        jac[0, 0] = jac[1, 1] = jac[2, 2] = 1.0
+        return jac
+
+
+class _Collision:
+    def __init__(self, low, high):
+        self.shadow = _Arm()
+        self.low = np.asarray(low, dtype=np.float64)
+        self.high = np.asarray(high, dtype=np.float64)
+
+    def check(self, q, *, policy=None):
+        q = np.asarray(q, dtype=np.float64)
+        inside = bool(np.all(q[:3] > self.low) and np.all(q[:3] < self.high))
+        return {"ok": not inside, "min_clearance_m": 0.0 if inside else 0.05,
+                "violations": ([{"kind": "clearance"}] if inside else []),
+                "n_violations": 1 if inside else 0}
+
+    def check_path(self, path, *, policy=None, zone_m=None):
+        for index, q in enumerate(path):
+            reading = self.check(q)
+            if not reading["ok"]:
+                return {"ok": False, "first_bad_index": index, "n_points": len(path),
+                        "violations": reading["violations"], "min_clearance_m": 0.0}
+        return {"ok": True, "first_bad_index": None, "n_points": len(path),
+                "min_clearance_m": 0.05}
+
+
+def _q(xyz):
+    q = np.zeros(7)
+    q[:3] = xyz
+    return q
+
+
+class _DriftEnv:
+    """Reaches on the first step, then jumps away during settle."""
+
+    def __init__(self):
+        self._tcp = np.asarray([0.2, 0.0, 1.0])
+        self.data = type("D", (), {"qpos": np.zeros(7)})()
+        self.data.qpos[:3] = self._tcp
+        self.sim_action_count = 0
+        self.osc = type("O", (), {})()
+        self.osc.origin_pos = np.zeros(3)
+        self.osc.origin_ori = np.eye(3)
+        self.osc.output_max = np.asarray([0.05, 0.05, 0.05, 0.5, 0.5, 0.5])
+        self.osc.input_ref_frame = "base"
+        self.osc.input_type = "delta"
+        self.osc.goal_pos = self._tcp.copy()
+        self.osc.goal_ori = np.eye(3)
+
+    def shadow(self):
+        env = self
+
+        class Shadow:
+            def set_arm(self, q):
+                env.data.qpos[:] = np.asarray(q, dtype=np.float64)
+
+            def forward(self):
+                return None
+
+            def site_pose(self):
+                return np.asarray(env.data.qpos[:3], dtype=np.float64).copy(), np.eye(3)
+
+            def sync(self, data, *, zero_velocity=True):
+                return None
+
+            def get_arm(self):
+                return np.asarray(env.data.qpos, dtype=np.float64).copy()
+
+        return Shadow()
+
+    def tcp_pose(self):
+        return self._tcp.copy(), np.eye(3)
+
+    def arm_qpos(self):
+        out = np.zeros(7)
+        out[:3] = self._tcp
+        return out
+
+    def base_rotation(self):
+        return np.eye(3)
+
+    def osc_part(self):
+        return self.osc
+
+    def step(self, action):
+        self.sim_action_count += 1
+        if self.sim_action_count >= 2:
+            self._tcp = self._tcp + np.asarray([0.04, 0.0, 0.0])
+        self.data.qpos[:3] = self._tcp
+        return {"terminated": False, "truncated": False,
+                "sim_action_count": self.sim_action_count}
+
+
+class ReferencePathTests(unittest.TestCase):
+    def test_clear_path_with_the_wrong_endpoint_is_not_accepted(self):
+        collision = _Collision(low=[5, 5, 5], high=[6, 6, 6])
+        recorded = [_q([0.0, 0.0, 0.0]), _q([0.2, 0.1, 0.05])]
+        result = motion.plan_to_pose(
+            collision, target_pos=[0.55, 0.0, 0.0], target_rot=np.eye(3),
+            reference_path=recorded, goal_pos_tol_m=0.01, goal_rot_tol_rad=0.1)
+        self.assertNotEqual(result.get("planner"), "evidence_reference_path")
+        self.assertIn("endpoint_position", result["reference_rejected"]["reasons"])
+        self.assertFalse(result["reference_rejected"]["endpoint_matches_target"])
+        self.assertGreater(result["reference_rejected"]["endpoint"]["pos_error_m"], 0.01)
+        if result.get("ok"):
+            self.assertIn(result["planner"], ("cartesian_checked", "direct_checked", "rrt_connect"))
+
+    def test_matching_reference_path_can_be_reused(self):
+        collision = _Collision(low=[5, 5, 5], high=[6, 6, 6])
+        recorded = [_q([0.0, 0.0, 0.0]), _q([0.2, 0.1, 0.05])]
+        result = motion.plan_to_pose(
+            collision, target_pos=[0.2, 0.1, 0.05], target_rot=np.eye(3),
+            reference_path=recorded, goal_pos_tol_m=0.01, goal_rot_tol_rad=0.1)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["planner"], "evidence_reference_path")
+        self.assertTrue(result["endpoint_matches_target"])
+        self.assertLessEqual(result["reference_endpoint"]["pos_error_m"], 0.01)
+
+    def test_matching_position_with_the_wrong_orientation_is_refused(self):
+        collision = _Collision(low=[5, 5, 5], high=[6, 6, 6])
+        recorded = [_q([0.2, 0.1, 0.05])]
+        yaw = motion._matrix_from_rotvec([0.0, 0.0, 0.4])
+        result = motion.plan_to_pose(
+            collision, target_pos=[0.2, 0.1, 0.05], target_rot=yaw,
+            reference_path=recorded, goal_pos_tol_m=0.01, goal_rot_tol_rad=0.1)
+        self.assertNotEqual(result.get("planner"), "evidence_reference_path")
+        self.assertIn("endpoint_orientation", result["reference_rejected"]["reasons"])
+        self.assertGreater(result["reference_rejected"]["endpoint"]["rot_error_rad"], 0.1)
+
+    def test_settle_that_leaves_the_tolerance_is_not_arrival(self):
+        env = _DriftEnv()
+        start = np.zeros(7)
+        start[:3] = env._tcp
+        goal = start.copy()
+        result = motion.execute_joint_path(
+            env, [start, goal], tcp_tol_m=0.01, rot_tol_rad=0.1,
+            final_settle_steps=2, final_tol_m=None, max_steps=6)
+        self.assertFalse(result["reached_path_end"])
+        self.assertFalse(result["ok"])
+        self.assertGreater(result["final_tcp_residual_m"], 0.01)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -44,12 +44,18 @@ from pi05_libero.policy_client import Pi05PolicyClient         # noqa: E402
 RUNS = ROOT / "runs_lilo" / "chains"
 
 
-def _attach_video(env, folder: Path):
+def _attach_video(env, folder: Path, *, run_id: str = ""):
     """Record the agent view after each real step.  Rendering does not step."""
+    import os
+    import time
     import imageio
     import numpy as np
     frames = []
     original = env.step
+    live = os.environ.get("SUCCESS1_LIVE_DIR")
+    live_dir = Path(live) if live else None
+    if live_dir is not None:
+        live_dir.mkdir(parents=True, exist_ok=True)
 
     def step(action):
         result = original(action)
@@ -57,7 +63,23 @@ def _attach_video(env, folder: Path):
         obs = env.observe(flip_images=True)
         if int(env.sim_action_count) != count:
             raise RuntimeError("video observe changed sim_action_count")
-        frames.append(np.asarray(obs["agentview_image"]))
+        image = np.asarray(obs["agentview_image"])
+        frames.append(image)
+        if live_dir is not None:
+            ctx = getattr(env, "step_context", None) or {}
+            imageio.imwrite(live_dir / "agent.jpg", image)
+            wrist = obs.get("robot0_eye_in_hand_image")
+            if wrist is not None:
+                imageio.imwrite(live_dir / "wrist.jpg", np.asarray(wrist))
+            meta = {
+                "run_id": run_id,
+                "seq": count,
+                "stage": ctx.get("stage"),
+                "phase": ctx.get("phase"),
+                "owner": ctx.get("controller_owner"),
+                "t": time.time(),
+            }
+            (live_dir / "frame.json").write_text(json.dumps(meta))
         return result
 
     env.step = step
@@ -183,7 +205,7 @@ def main() -> int:
             frozen_fixture_layout=init_decl.get("frozen_fixture_layout"))
         video_save = None
         if plan.get("record_video"):
-            video_save = _attach_video(env, Path(plan["record_video"]))
+            video_save = _attach_video(env, Path(plan["record_video"]), run_id=args.run_id)
         policy = Pi05PolicyClient(transport=args.transport, base_url=args.policy_url,
                                   execute_horizon=args.execute_horizon,
                                   policy_seed=args.policy_seed,

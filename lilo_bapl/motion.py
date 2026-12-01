@@ -710,12 +710,23 @@ def plan_cartesian_line(collision: CollisionModel, target_pos, target_rot, seed,
             "line_length_m": distance, "max_ik_error_m": max(r["pos_error_m"] for r in rows)}
 
 
+def _reference_endpoint(shadow, q_last) -> tuple[np.ndarray, np.ndarray]:
+    """FK of one joint node on the private model. Restores nothing; the caller does."""
+    shadow.set_arm(q_last)
+    shadow.forward()
+    pos, rot = shadow.site_pose()
+    return (np.asarray(pos, dtype=np.float64).reshape(3).copy(),
+            np.asarray(rot, dtype=np.float64).reshape(3, 3).copy())
+
+
 def plan_to_pose(collision: CollisionModel, target_pos, target_rot, *, seeds=None,
                  rng: np.random.Generator | None = None, time_limit_s: float = 12.0,
                  max_nodes: int = 2600,
                  terminal_policy: dict | None = None,
                  terminal_zone_m: float | None = None,
-                 reference_path=None) -> dict:
+                 reference_path=None,
+                 goal_pos_tol_m: float = 0.01,
+                 goal_rot_tol_rad: float = 0.1) -> dict:
     """IK, then a checked Cartesian line, then joint-space RRT as the fallback.
 
     The *terminal* pose is judged by ``terminal_policy`` (the stage's declared
@@ -728,23 +739,76 @@ def plan_to_pose(collision: CollisionModel, target_pos, target_rot, *, seeds=Non
     shadow = collision.shadow
     q_now = shadow.get_arm()
     reference_check = None
+    reference_rejected = None
     if reference_path:
-        # A measured path: the recorded successful run walked these joint
-        # positions.  It is offered as a *plan* only after our own collision
-        # model verifies it, and the verdict says the path came from evidence.
-        reference_check = collision.check_path(list(reference_path),
-                                               policy=terminal_policy,
-                                               zone_m=terminal_zone_m)
-        if reference_check.get("ok"):
-            last = np.asarray(reference_path[-1], dtype=np.float64).reshape(ARM_JOINTS)
+        # A recorded joint path is only a candidate. Collision clearance does
+        # not mean its end is this call's target. Reuse it only when the link
+        # from the live arm to the path start is clear, the path itself is
+        # clear, and the last node's FK matches the current position and
+        # orientation tolerances. Otherwise fall through to IK.
+        nodes = [np.asarray(q, dtype=np.float64).reshape(ARM_JOINTS) for q in reference_path]
+        reasons = []
+        link_check = None
+        endpoint = None
+        if not nodes:
+            reasons.append("empty_reference_path")
+        else:
+            reference_check = collision.check_path(nodes, policy=terminal_policy,
+                                                   zone_m=terminal_zone_m)
+            if not reference_check.get("ok"):
+                reasons.append("path_in_collision")
+            start_gap = float(np.max(np.abs(nodes[0] - q_now)))
+            if start_gap > 1e-6:
+                link = densify(q_now, nodes[0])
+                link_check = collision.check_path(link, policy=None, zone_m=None)
+                if not link_check.get("ok"):
+                    reasons.append("start_link_in_collision")
+            end_pos = end_rot = None
+            try:
+                end_pos, end_rot = _reference_endpoint(shadow, nodes[-1])
+            except Exception as exc:  # noqa: BLE001 - a bad FK is a rejected reference, not a crash
+                reasons.append(f"endpoint_fk_unavailable:{type(exc).__name__}")
+            finally:
+                shadow.set_arm(q_now)
+                shadow.forward()
+            pos_err = rot_err = None
+            if end_pos is not None and end_rot is not None:
+                pos_err = float(np.linalg.norm(
+                    end_pos - np.asarray(target_pos, dtype=np.float64).reshape(3)))
+                rot_err = float(np.linalg.norm(_rotvec(
+                    end_rot, np.asarray(target_rot, dtype=np.float64).reshape(3, 3))))
+            endpoint = {
+                "pos": None if end_pos is None else [float(v) for v in end_pos],
+                "pos_error_m": None if pos_err is None else round(pos_err, 6),
+                "rot_error_rad": None if rot_err is None else round(rot_err, 6),
+                "pos_tol_m": float(goal_pos_tol_m),
+                "rot_tol_rad": float(goal_rot_tol_rad),
+            }
+            if pos_err is None or pos_err > float(goal_pos_tol_m):
+                if end_pos is not None:
+                    reasons.append("endpoint_position")
+            if rot_err is None or rot_err > float(goal_rot_tol_rad):
+                if end_rot is not None:
+                    reasons.append("endpoint_orientation")
+        if not reasons:
             return {"ok": True, "planner": "evidence_reference_path",
-                    "path": [np.asarray(q, dtype=np.float64) for q in reference_path],
+                    "path": nodes,
                     "path_check": reference_check, "nodes": 0,
                     "reference_path_used": True,
                     "reference_path_source": "declared reference_joint_path",
-                    "target": {"pos": [float(v) for v in target_pos],
+                    "reference_endpoint": endpoint,
+                    "reference_start_link": link_check,
+                    "endpoint_matches_target": True,
+                    "target": {"pos": [float(v) for v in np.asarray(target_pos, dtype=np.float64).reshape(3)],
                                "rot": [float(v) for v in np.asarray(target_rot).reshape(-1)]},
-                    "target_joint_error_rad": round(float(np.max(np.abs(last - shadow.get_arm()))), 6)}
+                    "target_joint_error_rad": round(float(np.max(np.abs(nodes[-1] - q_now))), 6)}
+        reference_rejected = {
+            "reasons": reasons,
+            "endpoint": endpoint,
+            "path_check_ok": None if reference_check is None else bool(reference_check.get("ok")),
+            "start_link_ok": None if link_check is None else bool(link_check.get("ok")),
+            "endpoint_matches_target": False,
+        }
     candidate_seeds = [("current", q_now)]
     for index, seed in enumerate(seeds or []):
         candidate_seeds.append((f"declared_{index}",
@@ -768,6 +832,7 @@ def plan_to_pose(collision: CollisionModel, target_pos, target_rot, *, seeds=Non
     if chosen is None:
         return {"ok": False, "reason": "ik_failed_or_terminal_contact_refused", "ik": ik_rows,
                 "reference_path_check": reference_check,
+                "reference_rejected": reference_rejected,
                 "target": {"pos": [float(v) for v in target_pos],
                            "rot": [float(v) for v in np.asarray(target_rot).reshape(-1)]}}
     q_goal = np.asarray(chosen["q"], dtype=np.float64)
@@ -777,6 +842,7 @@ def plan_to_pose(collision: CollisionModel, target_pos, target_rot, *, seeds=Non
                                terminal_zone_m=terminal_zone_m)
     if line.get("ok"):
         line.update({"ik": ik_rows, "chosen_ik": chosen, "nodes": 0,
+                     "reference_rejected": reference_rejected,
                      "target": {"pos": [float(v) for v in target_pos],
                                 "rot": [float(v) for v in np.asarray(target_rot).reshape(-1)]}})
         return line
@@ -787,6 +853,7 @@ def plan_to_pose(collision: CollisionModel, target_pos, target_rot, *, seeds=Non
     if direct_check["ok"]:
         return {"ok": True, "planner": "direct_checked", "path": direct,
                 "ik": ik_rows, "chosen_ik": chosen, "path_check": direct_check,
+                "reference_rejected": reference_rejected,
                 "nodes": 0, "cartesian_attempt": {k: v for k, v in line.items()
                                                   if k != "path"},
                 "target": {"pos": [float(v) for v in target_pos],
@@ -796,6 +863,7 @@ def plan_to_pose(collision: CollisionModel, target_pos, target_rot, *, seeds=Non
     if not search.get("ok"):
         return {"ok": False, "reason": f"planning_failed:{search.get('reason')}",
                 "reference_path_check": reference_check,
+                "reference_rejected": reference_rejected,
                 "ik": ik_rows, "search": {k: v for k, v in search.items() if k != "path"},
                 "direct_path_check": direct_check,
                 "cartesian_attempt": {k: v for k, v in line.items() if k != "path"},
@@ -812,11 +880,13 @@ def plan_to_pose(collision: CollisionModel, target_pos, target_rot, *, seeds=Non
     if not final_check["ok"]:
         return {"ok": False, "reason": "densified_path_in_collision", "ik": ik_rows,
                 "reference_path_check": reference_check,
+                "reference_rejected": reference_rejected,
                 "path_check": final_check, "nodes": search.get("nodes"),
                 "target": {"pos": [float(v) for v in target_pos],
                            "rot": [float(v) for v in np.asarray(target_rot).reshape(-1)]}}
     return {"ok": True, "planner": "rrt_connect", "path": dense, "ik": ik_rows,
             "chosen_ik": chosen, "path_check": final_check,
+            "reference_rejected": reference_rejected,
             "nodes": search.get("nodes"),
             "search": {k: v for k, v in search.items() if k != "path"},
             "direct_path_check": direct_check,
@@ -996,7 +1066,8 @@ def execute_joint_path(env, path, *, gripper: float = 1.0, max_steps: int = 320,
                        rot_tol_rad: float = 0.100,
                        final_settle_steps: int = 0, final_tol_m: float | None = None,
                        log: Callable[[dict], None] | None = None,
-                       abort_fn: Callable[..., str | None] | None = None) -> dict:
+                       abort_fn: Callable[..., str | None] | None = None,
+                       task_pos=None, task_rot=None) -> dict:
     """Drive the TCP along the FK image of ``path`` through the real OSC.
 
     Why not send the joint error through the Jacobian?  Measured on this build
@@ -1060,6 +1131,7 @@ def execute_joint_path(env, path, *, gripper: float = 1.0, max_steps: int = 320,
     steps = 0
     reached = False
     settle_used = 0
+    stopped_run = False
     abort_reason: str | None = None
 
     def servo_step(wp_pos, wp_rot) -> tuple[float, float, bool]:
@@ -1148,6 +1220,7 @@ def execute_joint_path(env, path, *, gripper: float = 1.0, max_steps: int = 320,
             reached = True
             break
         if stopped:
+            stopped_run = True
             break
 
     # Final settle.  The waypoint loop stops as soon as the last waypoint is
@@ -1167,22 +1240,52 @@ def execute_joint_path(env, path, *, gripper: float = 1.0, max_steps: int = 320,
             _, _, stopped = servo_step(goal_wp_pos, goal_wp_rot)
             settle_used += 1
             if stopped:
+                stopped_run = True
                 break
 
     final_pos, final_rot = env.tcp_pose()
     goal_pos, goal_rot = tcp_waypoints[-1]
-    residual_m = float(np.linalg.norm(np.asarray(final_pos) - goal_pos))
-    residual_rot = float(np.linalg.norm(_rotvec_from_matrix(
-        goal_rot @ np.asarray(final_rot, dtype=np.float64).reshape(3, 3).T)))
+    final_pos = np.asarray(final_pos, dtype=np.float64).reshape(3)
+    final_rot = np.asarray(final_rot, dtype=np.float64).reshape(3, 3)
+    residual_m = float(np.linalg.norm(final_pos - goal_pos))
+    residual_rot = float(np.linalg.norm(_rotvec_from_matrix(goal_rot @ final_rot.T)))
     final_joints = np.asarray(env.arm_qpos(), dtype=np.float64)
+    # The waypoint loop's ``reached`` flag is only permission to settle. The
+    # recorded result is the pose after settle, and an abort or env stop
+    # cancels it.
+    reached_path_end = (not abort_reason) and (not stopped_run) and (
+        residual_m <= float(tcp_tol_m) and residual_rot <= float(rot_tol_rad))
+    task_pos_err = None
+    task_rot_err = None
+    reached_task_target = None
+    if task_pos is not None and task_rot is not None:
+        task_pos_err = float(np.linalg.norm(
+            final_pos - np.asarray(task_pos, dtype=np.float64).reshape(3)))
+        task_rot_err = float(np.linalg.norm(_rotvec(
+            final_rot, np.asarray(task_rot, dtype=np.float64).reshape(3, 3))))
+        reached_task_target = (not abort_reason) and (not stopped_run) and (
+            task_pos_err <= float(tcp_tol_m) and task_rot_err <= float(rot_tol_rad))
+        reached = bool(reached_task_target)
+        fail_reason = "task_target_not_reached"
+    else:
+        reached = bool(reached_path_end)
+        fail_reason = "tcp_target_not_reached" if steps >= max_steps else "stopped_by_env"
     if abort_reason:
-        reached = False
+        reason = abort_reason
+    elif reached:
+        reason = None
+    elif stopped_run:
+        reason = "stopped_by_env"
+    else:
+        reason = fail_reason
     return {
         "ok": bool(reached),
+        "reached_path_end": bool(reached_path_end),
+        "reached_task_target": reached_task_target,
+        "task_pos_error_m": None if task_pos_err is None else round(task_pos_err, 6),
+        "task_rot_error_rad": None if task_rot_err is None else round(task_rot_err, 6),
         "aborted": bool(abort_reason),
-        "reason": (abort_reason if abort_reason else
-                   (None if reached else ("tcp_target_not_reached" if steps >= max_steps
-                                          else "stopped_by_env"))),
+        "reason": reason,
         "steps": steps,
         "settle_steps": settle_used,
         "trajectory": trajectory,

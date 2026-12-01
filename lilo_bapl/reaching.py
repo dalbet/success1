@@ -293,7 +293,9 @@ class ReachingModule:
                               time_limit_s=self.time_limit_s, max_nodes=self.max_nodes,
                               terminal_policy=stage_policy,
                               terminal_zone_m=self.terminal_zone_m,
-                              reference_path=declaration.get("reference_joint_path"))
+                              reference_path=declaration.get("reference_joint_path"),
+                              goal_pos_tol_m=self.tcp_tol_m,
+                              goal_rot_tol_rad=self.rot_tol_rad)
         result["approach"] = pose
         result["takeover_declaration"] = declaration
         result["terminal_policy"] = {"id": stage_policy.get("id"),
@@ -314,11 +316,14 @@ class ReachingModule:
     def execute(self, plan: dict, *, gripper: float = 1.0, log=None) -> dict:
         if not plan.get("ok"):
             return {"ok": False, "reason": "no_plan", "plan_ok": False}
+        approach = plan.get("approach") or {}
         run = execute_joint_path(self.env, plan["path"], gripper=gripper,
                                 max_steps=self.max_steps, log=log,
                                 tcp_tol_m=self.tcp_tol_m, rot_tol_rad=self.rot_tol_rad,
                                 final_settle_steps=self.final_settle_steps,
-                                final_tol_m=self.final_tol_m)
+                                final_tol_m=self.final_tol_m,
+                                task_pos=approach.get("approach_pos"),
+                                task_rot=approach.get("approach_rot"))
         # Re-check what actually happened, not what was planned.  The same
         # declared grasp target is excluded here, so the executed-path check
         # asks the same question the plan asked.
