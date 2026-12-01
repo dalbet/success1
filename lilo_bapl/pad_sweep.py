@@ -94,6 +94,15 @@ LOADED_HALF_GAP_M = 0.014
 LOADED_Z_UP_M = 0.012
 CHEESE_LIFT_MARGIN_M = 0.002
 CHEESE_LIFT_MAX_M = 0.008
+# The descend servo stops the first time the TCP enters the frozen 4 mm band, so
+# it keeps a systematic vertical lag of up to one band width instead of reaching
+# the pose the plan verified as clear.  On r189b/init2 that lag put the pads on
+# the rim's top edge (closed at z 0.948) instead of on the wall, and the bowl
+# then hung 0.41 rad off level on a line contact.  The same scheme in r186 closed
+# z 0.942-0.949 on the wall and the bowl stayed level, so the lag is the
+# difference.  One extra settle pass removes it; the band stays the arrival test
+# and the settle can only tighten, never widen, what counts as arrived.
+DESCEND_SETTLE_M = 0.001
 
 
 def _r(values) -> list[float]:
@@ -1479,6 +1488,24 @@ def execute_pinch(env, *, require_cheese: bool, rest_z: float,
             pos_tol_m=TOL_VERTICAL_M, rot_tol_rad=ALIGN_ROT_TOL_RAD,
             stall_window=STALL_WINDOW, stall_eps_m=STALL_EPS_M,
             log=record("descend"), abort_fn=abort_if_drift, gripper_fn=gripper_fn)
+    settle = None
+    if descend.get("reason") == "reached":
+        lag = _axis_errors(env, target, frozen_rot_exec)["vertical_m"]
+        if float(lag) > DESCEND_SETTLE_M:
+            _tag_phase(env, "descend_depth")
+            used = int(descend.get("steps") or 0)
+            settle = servo_toward(
+                env, frozen_target, frozen_rot_exec, gripper=0.0,
+                max_steps=max(1, DESCEND_STEPS - used),
+                pos_tol_m=DESCEND_SETTLE_M, rot_tol_rad=ALIGN_ROT_TOL_RAD,
+                stall_window=STALL_WINDOW, stall_eps_m=STALL_EPS_M,
+                log=record("descend_depth"), abort_fn=abort_if_drift,
+                gripper_fn=gripper_fn)
+            settle = {**settle,
+                      "lag_before_m": round(float(lag), 6),
+                      "lag_after_m": round(float(_axis_errors(
+                          env, target, frozen_rot_exec)["vertical_m"]), 6),
+                      "tolerance_m": DESCEND_SETTLE_M}
     errors = _axis_errors(env, target, frozen_rot_exec)
     sweep = sweep_report(env, plan["chosen_rim"])
     bowl1 = goals.body_pos(env, "akita_black_bowl_1")
@@ -1486,7 +1513,9 @@ def execute_pinch(env, *, require_cheese: bool, rest_z: float,
     if bowl0 is not None and bowl1 is not None:
         pushed = float(np.linalg.norm(np.asarray(bowl1)[:2] - np.asarray(bowl0)[:2]))
     push_ok = pushed is not None and pushed <= BOWL_PUSH_MAX_M
-    aborted = descend.get("reason") in stop_reasons or align.get("reason") in stop_reasons
+    aborted = (descend.get("reason") in stop_reasons
+               or align.get("reason") in stop_reasons
+               or (settle or {}).get("reason") in stop_reasons)
     arrived = bool(errors["within"] and sweep.get("ok") and push_ok and not aborted)
     out["motion_trace"] = trace
     out["descend"] = {
@@ -1494,6 +1523,8 @@ def execute_pinch(env, *, require_cheese: bool, rest_z: float,
         "align_steps": align.get("steps"),
         "reason": descend.get("reason"),
         "steps": descend.get("steps"),
+        "depth_settle": None if settle is None else {
+            k: v for k, v in settle.items() if k not in ("actions", "trace")},
         "errors": {k: (round(v, 6) if isinstance(v, float) else _r(v) if k == "tcp" else v)
                    for k, v in errors.items()},
         "sweep": sweep,
@@ -1515,6 +1546,8 @@ def execute_pinch(env, *, require_cheese: bool, rest_z: float,
         if aborted:
             failure = "A"
             reason = str(descend.get("reason") if descend.get("reason") in stop_reasons
+                         else (settle or {}).get("reason")
+                         if (settle or {}).get("reason") in stop_reasons
                          else align.get("reason"))
         elif not errors["within"]:
             failure = "B"
@@ -1641,6 +1674,11 @@ def execute_pinch(env, *, require_cheese: bool, rest_z: float,
         "failure_class": None if (loaded_confirm if require_cheese else geometry_pass) else "C",
         "reason": hold_reason if require_cheese else (None if geometry_pass else "lift_did_not_hold_grasp"),
         "bowl_z": None if bowl is None else float(bowl[2]),
+        # Tilt and the cheese's pose in the bowl frame are recorded next to the
+        # world-xy payload check, so a hanging-tilt grasp is visible as such
+        # instead of only as a payload miss.
+        "bowl_tilt_rad": payload.get("bowl_tilt_rad"),
+        "cheese_relative_in_bowl": payload.get("relative_pos_in_bowl"),
         "confirm_samples": len(tracker.history),
     })
     return out
