@@ -318,13 +318,16 @@ class ReachingModule:
         if not plan.get("ok"):
             return {"ok": False, "reason": "no_plan", "plan_ok": False}
         approach = plan.get("approach") or {}
+        # The task-pose check belongs to a reused reference path. Bowl, transport
+        # and stove connectors keep the path-end decision they already had.
+        task_pose = plan.get("planner") in ("evidence_reference_path", "reference_path_adapted")
         run = execute_joint_path(self.env, plan["path"], gripper=gripper,
                                 max_steps=self.max_steps, log=log,
                                 tcp_tol_m=self.tcp_tol_m, rot_tol_rad=self.rot_tol_rad,
                                 final_settle_steps=self.final_settle_steps,
                                 final_tol_m=self.final_tol_m,
-                                task_pos=approach.get("approach_pos"),
-                                task_rot=approach.get("approach_rot"))
+                                task_pos=approach.get("approach_pos") if task_pose else None,
+                                task_rot=approach.get("approach_rot") if task_pose else None)
         # Re-check what actually happened, not what was planned.  The same
         # declared grasp target is excluded here, so the executed-path check
         # asks the same question the plan asked.
