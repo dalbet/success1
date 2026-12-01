@@ -295,7 +295,8 @@ class ReachingModule:
                               terminal_zone_m=self.terminal_zone_m,
                               reference_path=declaration.get("reference_joint_path"),
                               goal_pos_tol_m=self.tcp_tol_m,
-                              goal_rot_tol_rad=self.rot_tol_rad)
+                              goal_rot_tol_rad=self.rot_tol_rad,
+                              min_free_clearance_m=0.010)
         result["approach"] = pose
         result["takeover_declaration"] = declaration
         result["terminal_policy"] = {"id": stage_policy.get("id"),

@@ -788,9 +788,49 @@ def _lifted_cartesian_suffix(collision: CollisionModel, q_free, target_pos, targ
     return {"ok": True, "path": path, "lift_m": lift}
 
 
+def _in_zone_bridge(collision: CollisionModel, q_free, target_pos, target_rot, *,
+                     terminal_policy, terminal_zone_m, q_goal) -> dict:
+    """One re-solved waypoint inside the existing terminal zone, then the goal.
+
+    Samples between that waypoint and the goal are inside the zone, where the
+    declared contact policy already applies. The waypoint list is what the
+    entry gate measures, matching the recorded reference path. A dense joint
+    check still has to pass the corridor; a hard collision is not dropped.
+    """
+    if terminal_zone_m is None or float(terminal_zone_m) <= 0.0:
+        return {"ok": False, "reason": "no_terminal_zone"}
+    goal_pos = np.asarray(target_pos, dtype=np.float64).reshape(3)
+    goal_rot = np.asarray(target_rot, dtype=np.float64).reshape(3, 3)
+    mid_pos = goal_pos + np.asarray([0.0, 0.0, float(terminal_zone_m) * 0.95])
+    mid = solve_ik(collision.shadow, mid_pos, goal_rot, q_free, max_iter=80)
+    if not mid.get("ok"):
+        return {"ok": False, "reason": "bridge_ik_failed"}
+    q_mid = np.asarray(mid["q"], dtype=np.float64)
+    end_pos, _ = _reference_endpoint(collision.shadow, q_mid)
+    if float(np.linalg.norm(end_pos - goal_pos)) > float(terminal_zone_m):
+        return {"ok": False, "reason": "bridge_outside_zone",
+                "distance_m": round(float(np.linalg.norm(end_pos - goal_pos)), 6)}
+    path = [np.asarray(q_free, dtype=np.float64), q_mid, np.asarray(q_goal, dtype=np.float64)]
+    sparse = collision.check_path(path, policy=terminal_policy, zone_m=terminal_zone_m)
+    dense: list[np.ndarray] = []
+    for a, b in zip(path[:-1], path[1:]):
+        piece = densify(a, b)
+        dense.extend(piece if not dense else piece[1:])
+    dense_check = collision.check_path(dense, policy=terminal_policy, zone_m=terminal_zone_m)
+    if not sparse.get("ok") or not dense_check.get("ok"):
+        return {"ok": False, "reason": "bridge_in_collision",
+                "path_check": sparse, "dense_check": {
+                    "ok": dense_check.get("ok"),
+                    "min_clearance_m": dense_check.get("min_clearance_m"),
+                    "first_bad_index": dense_check.get("first_bad_index")}}
+    return {"ok": True, "path": path, "path_check": sparse,
+            "dense_clearance_m": dense_check.get("min_clearance_m")}
+
+
 def _adapt_reference_endpoint(collision: CollisionModel, nodes, q_goal, target_pos,
                                target_rot, *, terminal_policy, terminal_zone_m,
-                               goal_pos_tol_m, goal_rot_tol_rad) -> dict:
+                               goal_pos_tol_m, goal_rot_tol_rad,
+                               min_free_clearance_m: float | None = None) -> dict:
     """Re-solve only the end of a clear reference path and check that joint link.
 
     The recorded joints stay a prefix. They are not translated. The goal joint
@@ -807,7 +847,14 @@ def _adapt_reference_endpoint(collision: CollisionModel, nodes, q_goal, target_p
         free: list[np.ndarray] = []
         for q in nodes:
             reading = collision.check(np.asarray(q, dtype=np.float64), policy=None)
+            clearance = reading.get("min_clearance_m")
             if not reading.get("ok"):
+                break
+            # The entry gate reads this same minimum. A node that only clears
+            # the tighter corridor still fails that gate, so it cannot stay in
+            # the reused prefix.
+            if (min_free_clearance_m is not None and clearance is not None
+                    and float(clearance) < float(min_free_clearance_m)):
                 break
             free.append(np.asarray(q, dtype=np.float64).copy())
         if not free:
@@ -864,6 +911,37 @@ def _adapt_reference_endpoint(collision: CollisionModel, nodes, q_goal, target_p
             return {"ok": False, "reason": "adapted_endpoint_mismatch",
                     "endpoint": endpoint, "suffix_check": suffix_check,
                     "path_check": full_check}
+        reported = full_check.get("min_clearance_m")
+        if (min_free_clearance_m is not None and reported is not None
+                and float(reported) < float(min_free_clearance_m)):
+            bridge = _in_zone_bridge(
+                collision, free[-1], target_pos, target_rot,
+                terminal_policy=terminal_policy, terminal_zone_m=terminal_zone_m,
+                q_goal=q_goal)
+            if not bridge.get("ok"):
+                return {"ok": False, "reason": "adapted_clearance_below_gate",
+                        "path_check": full_check, "bridge": {k: v for k, v in bridge.items() if k != "path"},
+                        "min_free_clearance_m": min_free_clearance_m}
+            full = [np.asarray(q, dtype=np.float64).copy() for q in free]
+            full.extend(bridge["path"][1:])
+            full_check = collision.check_path(full, policy=terminal_policy, zone_m=terminal_zone_m)
+            if (not full_check.get("ok") or full_check.get("min_clearance_m") is None
+                    or float(full_check["min_clearance_m"]) < float(min_free_clearance_m)):
+                return {"ok": False, "reason": "adapted_clearance_below_gate",
+                        "path_check": full_check, "min_free_clearance_m": min_free_clearance_m}
+            end_pos, end_rot = _reference_endpoint(shadow, full[-1])
+            pos_err = float(np.linalg.norm(
+                end_pos - np.asarray(target_pos, dtype=np.float64).reshape(3)))
+            rot_err = float(np.linalg.norm(_rotvec(
+                end_rot, np.asarray(target_rot, dtype=np.float64).reshape(3, 3))))
+            if pos_err > float(goal_pos_tol_m) or rot_err > float(goal_rot_tol_rad):
+                return {"ok": False, "reason": "adapted_endpoint_mismatch",
+                        "pos_error_m": round(pos_err, 6), "rot_error_rad": round(rot_err, 6)}
+            endpoint = {"pos": [float(v) for v in end_pos],
+                        "pos_error_m": round(pos_err, 6),
+                        "rot_error_rad": round(rot_err, 6),
+                        "pos_tol_m": float(goal_pos_tol_m),
+                        "rot_tol_rad": float(goal_rot_tol_rad)}
         return {"ok": True, "planner": "reference_path_adapted", "path": full,
                 "path_check": full_check, "suffix_check": suffix_check,
                 "reference_endpoint": endpoint, "endpoint_matches_target": True,
@@ -881,7 +959,8 @@ def plan_to_pose(collision: CollisionModel, target_pos, target_rot, *, seeds=Non
                  terminal_zone_m: float | None = None,
                  reference_path=None,
                  goal_pos_tol_m: float = 0.01,
-                 goal_rot_tol_rad: float = 0.1) -> dict:
+                 goal_rot_tol_rad: float = 0.1,
+                 min_free_clearance_m: float | None = None) -> dict:
     """IK, then a checked Cartesian line, then joint-space RRT as the fallback.
 
     The *terminal* pose is judged by ``terminal_policy`` (the stage's declared
@@ -998,7 +1077,8 @@ def plan_to_pose(collision: CollisionModel, target_pos, target_rot, *, seeds=Non
         adapted = _adapt_reference_endpoint(
             collision, nodes, q_goal, target_pos, target_rot,
             terminal_policy=terminal_policy, terminal_zone_m=terminal_zone_m,
-            goal_pos_tol_m=goal_pos_tol_m, goal_rot_tol_rad=goal_rot_tol_rad)
+            goal_pos_tol_m=goal_pos_tol_m, goal_rot_tol_rad=goal_rot_tol_rad,
+            min_free_clearance_m=min_free_clearance_m)
         if adapted.get("ok"):
             adapted.update({
                 "ik": ik_rows, "chosen_ik": chosen, "nodes": adapted.get("nodes", 0),
