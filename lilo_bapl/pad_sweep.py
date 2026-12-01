@@ -53,6 +53,10 @@ TOL_JAW_M = 0.004
 TOL_TANGENT_M = 0.004
 TOL_VERTICAL_M = 0.004
 THIN_COS_MIN = 0.94
+# The arrival test has always meant "the jaw line lies along the wall's thin
+# axis".  Expressed as an angle so a half-turn-equivalent pose is accepted:
+# acos(0.94) = 0.3479 rad.
+THIN_ROT_MAX_RAD = float(np.arccos(THIN_COS_MIN))
 BOWL_PUSH_MAX_M = 0.003
 ALIGN_STEPS = 40
 # r181 loaded descent closed 110 mm of a 126 mm gap in 50 steps.
@@ -60,6 +64,22 @@ ALIGN_STEPS = 40
 # goal stayed a pure translation of the world goal. The only change is
 # this step cap. Tolerances, pose, and the control law stay as they were.
 DESCEND_STEPS = 150
+# A parallel jaw is symmetric under a half turn about its own approach axis:
+# the jaw line is the same and the two pads swap.  The approach frame is
+# therefore only defined up to ``JAW_HALF_TURN``; the plan picks the member of
+# that pair that is closer to the pose the arm already holds, and the same
+# convention is used by the arrival test and by the pad-sweep test.
+JAW_HALF_TURN = np.diag([-1.0, -1.0, 1.0])
+# Rotation the OSC can deliver in one control step at its frozen output_max.
+# Used only to size the alignment step budget; it is a measured contract, not
+# a success threshold.
+ALIGN_MARGIN_STEPS = 10
+ALIGN_MAX_STEPS = 120
+# The alignment tolerance the geometric skill has always used for the wrist.
+ALIGN_ROT_TOL_RAD = 0.08
+# A yaw or tilt moves a rim point of radius r by r * angle, so the rotation
+# that moves the rim by the existing 3 mm push bound is BOWL_PUSH_MAX_M / r.
+# Reported as a classification, never used to widen the push bound itself.
 CLOSE_STEPS = 24
 LIFT_M = 0.040
 STALL_WINDOW = 8
@@ -132,6 +152,20 @@ def _pads(env) -> list[dict]:
         out.append(box)
     out.sort(key=lambda row: float(row["center_site"][0]))
     return out
+
+
+def _bowl_box_rows(env) -> list[dict]:
+    """Every box geom of the bowl body, independent of the top-ring z window."""
+    model = env.model
+    body = int(model.body_name2id("akita_black_bowl_1_main"))
+    rows = []
+    for gid in range(int(model.ngeom)):
+        if int(model.geom_bodyid[gid]) != body:
+            continue
+        if int(model.geom_type[gid]) != 6:
+            continue
+        rows.append(_box(env, gid))
+    return rows
 
 
 def _top_ring(env) -> list[dict]:
@@ -303,12 +337,23 @@ def sweep_report(env, chosen_name: str) -> dict:
     if len(pads) != 2:
         return {"ok": False, "reason": "pads_missing"}
     chosen = None
+    from_top_ring = True
     for row in _top_ring(env):
         if row["name"] == chosen_name:
             chosen = row
             break
     if chosen is None:
-        return {"ok": False, "reason": "chosen_rim_missing", "name": chosen_name}
+        # The top ring is a 4 mm z window.  A bowl that has been tilted moves
+        # its own rim geoms out of that window; the geom is still there and the
+        # question ("does this wall sit in the pad sweep?") is still answerable.
+        # Look it up by name and say which lookup was used.
+        from_top_ring = False
+        for row in _bowl_box_rows(env):
+            if row["name"] == chosen_name:
+                chosen = row
+                break
+    if chosen is None:
+        return {"ok": False, "reason": "chosen_rim_absent_from_bowl_body", "name": chosen_name}
     tcp, rot = _site(env)
     jaw = rot[:, 0].copy()
     tangent = rot[:, 1].copy()
@@ -352,6 +397,7 @@ def sweep_report(env, chosen_name: str) -> dict:
         "pad_center_site": [_r(pads[0]["center_site"]), _r(pads[1]["center_site"])],
         "pad_half_site_m": [pads[0]["half_site_m"], pads[1]["half_site_m"]],
         "rim": chosen["name"],
+        "rim_lookup": "top_ring" if from_top_ring else "named_geom_fallback",
         "rim_pos": _r(chosen["pos"]),
         "thin_half_m": round(float(chosen["thin_half_m"]), 6),
     }
@@ -383,7 +429,29 @@ def _two_rim_candidates(ring, bowl_pos, cheese_pos) -> list[dict]:
     return out
 
 
-def _jaw_frame(row, bowl_pos):
+def _rotvec_norm(a, b) -> float:
+    """Angle of the rotation that takes ``b`` to ``a``."""
+    from .motion import _rotvec_from_matrix
+    return float(np.linalg.norm(_rotvec_from_matrix(
+        np.asarray(a, dtype=np.float64) @ np.asarray(b, dtype=np.float64).T)))
+
+
+def parallel_jaw_error(rot_a, rot_b) -> dict:
+    """Grasp-orientation error with the parallel-jaw half turn quotiented out.
+
+    A parallel jaw cannot tell its jaw axis from the opposite axis: the pads
+    swap and the jaw line is unchanged.  The directed error is kept next to the
+    quotiented one so a reader sees both numbers.
+    """
+    directed = _rotvec_norm(rot_a, rot_b)
+    flipped = _rotvec_norm(np.asarray(rot_a) @ JAW_HALF_TURN, rot_b)
+    return {"directed_rad": round(directed, 6),
+            "half_turn_rad": round(flipped, 6),
+            "grasp_rad": round(min(directed, flipped), 6),
+            "half_turn_used": bool(flipped < directed)}
+
+
+def _jaw_frame(row, bowl_pos, prefer_rot=None):
     thin = np.array([row["thin_axis"][0], row["thin_axis"][1], 0.0])
     if float(np.linalg.norm(thin)) < 1e-6:
         return None
@@ -396,8 +464,19 @@ def _jaw_frame(row, bowl_pos):
     y_axis = y_axis / max(float(np.linalg.norm(y_axis)), 1e-9)
     x_axis = np.cross(y_axis, z_axis)
     rot = np.column_stack([x_axis, y_axis, z_axis])
+    choice = {"preferred_available": prefer_rot is not None,
+              "chosen": "as_framed"}
+    if prefer_rot is not None:
+        flipped = rot @ JAW_HALF_TURN
+        err = parallel_jaw_error(rot, prefer_rot)
+        if err["half_turn_used"]:
+            rot = flipped
+            choice["chosen"] = "half_turn"
+        choice["error"] = err
+        choice["as_framed_rad"] = round(_rotvec_norm(
+            np.column_stack([x_axis, y_axis, z_axis]), prefer_rot), 6)
     base_z = float(row["pos"][2] - (rot @ np.array([0.0, 0.0, -0.0036]))[2])
-    return thin, rot, base_z
+    return thin, rot, base_z, choice
 
 
 def _finger_gap(raw, data, half_gap: float) -> None:
@@ -556,13 +635,13 @@ def mujoco_name(raw, geom_name: str) -> int:
     return int(mujoco.mj_name2id(raw, mujoco.mjtObj.mjOBJ_GEOM, geom_name))
 
 
-def _open_pose(shadow, row, bowl_pos, z_up: float, seed) -> dict | None:
+def _open_pose(shadow, row, bowl_pos, z_up: float, seed, prefer_rot=None) -> dict | None:
     """Place the narrowed hand on the shadow model. Does not touch live qpos."""
     from .motion import solve_ik
-    framed = _jaw_frame(row, bowl_pos)
+    framed = _jaw_frame(row, bowl_pos, prefer_rot=prefer_rot)
     if framed is None:
         return None
-    thin, rot, base_z = framed
+    thin, rot, base_z, choice = framed
     target = np.asarray(row["pos"], dtype=np.float64).copy()
     target[2] = base_z + float(z_up)
     ik = solve_ik(shadow, target, rot, seed, max_iter=80, pos_tol=0.002, rot_tol=0.05)
@@ -587,12 +666,13 @@ def _open_pose(shadow, row, bowl_pos, z_up: float, seed) -> dict | None:
         "aperture_band_m": APERTURE_BAND_M,
         "sweep": sweep,
         "rim": row,
+        "target_rot_choice": choice,
     }
 
 
-def _clear_row(shadow, row, bowl_pos, seed) -> dict | None:
+def _clear_row(shadow, row, bowl_pos, seed, prefer_rot=None) -> dict | None:
     """Nominal height, then one cheese-only lift. No live qpos write."""
-    trial = _open_pose(shadow, row, bowl_pos, LOADED_Z_UP_M, seed)
+    trial = _open_pose(shadow, row, bowl_pos, LOADED_Z_UP_M, seed, prefer_rot=prefer_rot)
     if trial is None or trial["ok"]:
         return trial
     deficit = float(trial.get("cheese_deficit_m") or 0.0)
@@ -602,7 +682,8 @@ def _clear_row(shadow, row, bowl_pos, seed) -> dict | None:
         for item in (trial.get("penetrations") or []))
     if cheese_only and 0.0 < deficit <= CHEESE_LIFT_MAX_M:
         lifted = _open_pose(
-            shadow, row, bowl_pos, LOADED_Z_UP_M + deficit + CHEESE_LIFT_MARGIN_M, seed)
+            shadow, row, bowl_pos, LOADED_Z_UP_M + deficit + CHEESE_LIFT_MARGIN_M, seed,
+            prefer_rot=prefer_rot)
         if lifted is not None:
             lifted["nominal_z_up_m"] = LOADED_Z_UP_M
             lifted["cheese_penetration_m"] = round(deficit, 5)
@@ -611,14 +692,14 @@ def _clear_row(shadow, row, bowl_pos, seed) -> dict | None:
     return trial
 
 
-def _clearance_target(env, row, bowl_pos) -> dict | None:
+def _clearance_target(env, row, bowl_pos, prefer_rot=None) -> dict | None:
     """IK the open hand on the shadow model. Live qpos is not written."""
     from .motion import ShadowModel
-    if _jaw_frame(row, bowl_pos) is None:
+    if _jaw_frame(row, bowl_pos, prefer_rot=prefer_rot) is None:
         return None
     shadow = ShadowModel(env.sim.model)
     shadow.sync(env.sim.data)
-    return _clear_row(shadow, row, bowl_pos, shadow.get_arm())
+    return _clear_row(shadow, row, bowl_pos, shadow.get_arm(), prefer_rot=prefer_rot)
 
 
 def _candidate_record(row, trial) -> dict:
@@ -659,6 +740,7 @@ def _candidate_record(row, trial) -> dict:
         "lift_m": None if trial is None else trial.get("lift_m"),
         "sweep": sweep,
         "pos": _r(row["pos"]),
+        "target_rot_choice": None if trial is None else trial.get("target_rot_choice"),
     }
 
 
@@ -684,6 +766,7 @@ def public_plan(plan: dict) -> dict:
         "planned_pad_half_gap_m": plan.get("planned_pad_half_gap_m"),
         "confirmed_pad_half_gap_m": plan.get("confirmed_pad_half_gap_m"),
         "finger_half_gap_m": plan.get("finger_half_gap_m"),
+        "target_rot_choice": plan.get("target_rot_choice"),
     }
     if view["available"]:
         for key in ("chosen_pos", "target_pos", "tcp_at_plan"):
@@ -710,7 +793,7 @@ def plan_pinch(env) -> dict:
         checked = []
         chosen_clear = None
         for row in _two_rim_candidates(ring, bowl, cheese):
-            trial = _clearance_target(env, row, bowl)
+            trial = _clearance_target(env, row, bowl, prefer_rot=rot)
             if trial is None:
                 continue
             checked.append(_candidate_record(row, trial))
@@ -736,6 +819,8 @@ def plan_pinch(env) -> dict:
             "chosen_pos": chosen["pos"].copy(),
             "thin_half_m": float(chosen["thin_half_m"]),
             "alignment_before_yaw": None,
+            "target_rot_choice": chosen_clear.get("target_rot_choice"),
+            "prefer_rot_source": "live grip-site rotation at plan time",
             "candidates": checked,
             "g25_selected": chosen["name"].endswith("_g25"),
             "pad_center_site_z": -0.0036,
@@ -797,7 +882,6 @@ def plan_pinch(env) -> dict:
     y_axis = y_axis / max(float(np.linalg.norm(y_axis)), 1e-9)
     x_axis = np.cross(y_axis, z_axis)
     target_rot = np.column_stack([x_axis, y_axis, z_axis])
-    pad_z = float(np.mean([pads[0]["center_site"][2], pads[1]["center_site"][2]]))
     pad_offset = target_rot @ np.array([0.0, 0.0, pad_z])
     target = chosen["pos"].copy()
     target[2] = float(chosen["pos"][2] - pad_offset[2])
@@ -812,6 +896,11 @@ def plan_pinch(env) -> dict:
         "chosen_pos": chosen["pos"].copy(),
         "thin_half_m": float(chosen["thin_half_m"]),
         "alignment_before_yaw": round(float(cosine), 6),
+        "target_rot_choice": {
+            "preferred_available": True,
+            "chosen": "jaw_sign_matches_current",
+            "error": parallel_jaw_error(target_rot, rot),
+        },
         "candidates": [
             {"name": row["name"], "cosine": round(float(score), 6),
              "pos": _r(row["pos"])}
@@ -855,11 +944,14 @@ def _axis_errors(env, target_pos, target_rot) -> dict:
         "tcp": tcp.copy(),
         "site_x_dot_target_x": float(np.dot(rot[:, 0], jaw)),
     }
+    # The same quotiented grasp orientation the pad-sweep test uses.  The
+    # signed dot stays in the evidence so a reader can see both numbers.
+    errors["parallel_jaw"] = parallel_jaw_error(target_rot, rot)
     errors["within"] = bool(
         errors["jaw_m"] <= TOL_JAW_M
         and errors["tangent_m"] <= TOL_TANGENT_M
         and errors["vertical_m"] <= TOL_VERTICAL_M
-        and errors["site_x_dot_target_x"] >= THIN_COS_MIN)
+        and errors["parallel_jaw"]["grasp_rad"] <= THIN_ROT_MAX_RAD)
     return errors
 
 
@@ -1021,6 +1113,88 @@ def _establish_aperture(env) -> dict:
     }
 
 
+def _yaw_tilt(quat_wxyz) -> dict:
+    """Yaw about the table normal and total tilt of a body quaternion."""
+    w, x, y, z = (float(v) for v in quat_wxyz)
+    norm = (w * w + x * x + y * y + z * z) ** 0.5
+    if norm < 1e-9:
+        return {"yaw_rad": None, "tilt_rad": None}
+    w, x, y, z = w / norm, x / norm, y / norm, z / norm
+    yaw = float(np.arctan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z)))
+    tilt = float(2.0 * np.arccos(min(1.0, abs(w))))
+    return {"yaw_rad": round(yaw, 6), "tilt_rad": round(tilt, 6)}
+
+
+def _bowl_change(before: dict | None, after: dict | None) -> dict:
+    """Translation, yaw and tilt of the bowl between two readings."""
+    if not before or not after or before.get("pos") is None or after.get("pos") is None:
+        return {"available": False}
+    p0 = np.asarray(before["pos"], dtype=np.float64).reshape(3)
+    p1 = np.asarray(after["pos"], dtype=np.float64).reshape(3)
+    y0 = _yaw_tilt(before.get("quat_wxyz") or [1, 0, 0, 0])
+    y1 = _yaw_tilt(after.get("quat_wxyz") or [1, 0, 0, 0])
+    yaw_delta = None
+    if y0["yaw_rad"] is not None and y1["yaw_rad"] is not None:
+        yaw_delta = round(float((y1["yaw_rad"] - y0["yaw_rad"] + np.pi) % (2.0 * np.pi) - np.pi), 6)
+    return {
+        "available": True,
+        "xy_shift_m": round(float(np.linalg.norm((p1 - p0)[:2])), 6),
+        "z_shift_m": round(float(p1[2] - p0[2]), 6),
+        "from": [round(float(v), 6) for v in p0],
+        "to": [round(float(v), 6) for v in p1],
+        "yaw_from_rad": y0["yaw_rad"],
+        "yaw_to_rad": y1["yaw_rad"],
+        "yaw_delta_rad": yaw_delta,
+        "tilt_from_rad": y0["tilt_rad"],
+        "tilt_to_rad": y1["tilt_rad"],
+    }
+
+
+def classify_drift(*, bowl: dict, rim_shift_m: float | None, rim_radius_m: float | None,
+                   first_official_contact: int | None, drift_step: int | None) -> dict:
+    """Name what moved, using the same 3 mm bound the guard already uses.
+
+    A rotation moves a rim point of radius r by r * angle, so the angle that
+    moves the rim by BOWL_PUSH_MAX_M is the rotation analogue of the existing
+    translation bound.  Nothing here widens either bound.
+    """
+    if not bowl.get("available"):
+        return {"class": "unavailable", "why": "bowl_pose_unavailable"}
+    xy = float(bowl["xy_shift_m"])
+    yaw = bowl.get("yaw_delta_rad")
+    tilt = bowl.get("tilt_to_rad")
+    rot_bound = None
+    if rim_radius_m and rim_radius_m > 1e-6:
+        rot_bound = round(float(BOWL_PUSH_MAX_M / rim_radius_m), 6)
+    rotation_seen = bool(yaw is not None and rot_bound is not None and abs(yaw) > rot_bound)
+    if tilt is not None and rot_bound is not None and tilt > rot_bound:
+        rotation_seen = True
+    contact_before = bool(first_official_contact is not None and drift_step is not None
+                          and int(first_official_contact) <= int(drift_step))
+    if xy > BOWL_PUSH_MAX_M and not rotation_seen:
+        cls = "bowl_translated_by_contact"
+    elif rotation_seen:
+        cls = "bowl_rotated_by_contact" if contact_before else "bowl_rotated_without_measured_contact"
+    elif rim_shift_m is not None and rim_shift_m > BOWL_PUSH_MAX_M:
+        cls = "rim_reference_moved_bowl_static"
+    else:
+        cls = "no_measured_motion"
+    return {
+        "class": cls,
+        "bowl_xy_shift_m": xy,
+        "bowl_yaw_delta_rad": yaw,
+        "bowl_tilt_rad": tilt,
+        "rim_shift_m": None if rim_shift_m is None else round(float(rim_shift_m), 6),
+        "rim_radius_m": None if rim_radius_m is None else round(float(rim_radius_m), 6),
+        "rotation_bound_rad": rot_bound,
+        "translation_bound_m": BOWL_PUSH_MAX_M,
+        "first_official_finger_contact_step": first_official_contact,
+        "drift_step": drift_step,
+        "contact_preceded_drift": contact_before,
+        "bounds_unchanged": True,
+    }
+
+
 def _tag_phase(env, phase: str) -> None:
     ctx = getattr(env, "step_context", None)
     if isinstance(ctx, dict):
@@ -1032,6 +1206,7 @@ def execute_pinch(env, *, require_cheese: bool, rest_z: float,
                   on_phase: Callable[[str, dict], None] | None = None) -> dict:
     """Confirm the measured aperture, then align and descend only if that shape is clear."""
     bowl0 = goals.body_pos(env, "akita_black_bowl_1")
+    bowl0_pose = _body_pose(env, "akita_black_bowl_1")
     established = _establish_aperture(env) if require_cheese else None
     plan = plan_pinch(env) if established is None or established.get("confirmed") else {
         "available": False, "reason": "aperture_not_confirmed", "candidates": []}
@@ -1075,9 +1250,43 @@ def execute_pinch(env, *, require_cheese: bool, rest_z: float,
     chosen_name = str(plan["chosen_rim"])
     trace: list[dict] = []
     seen_contact = {"hit": False}
+    first_official = {"step": None, "sim_action_count": None}
+    drift: dict = {"triggered": False}
     prev_tcp: np.ndarray | None = None
     prev_goal: np.ndarray | None = None
     dt = float(env.control_timestep() or 0.05)
+    # The pose to servo: the planned grasp orientation or its parallel-jaw
+    # half turn, whichever the arm already holds more closely.  Both are the
+    # same grasp; only the travel differs.
+    _, rot_now = _site(env)
+    planned_rad = _rotvec_norm(target_rot, rot_now)
+    half_rad = _rotvec_norm(target_rot @ JAW_HALF_TURN, rot_now)
+    use_half = bool(half_rad < planned_rad)
+    frozen_rot_exec = (target_rot @ JAW_HALF_TURN) if use_half else target_rot.copy()
+    part = env.osc_part() if hasattr(env, "osc_part") else None
+    out_max_rot = 0.5
+    if part is not None:
+        try:
+            out_max_rot = float(np.asarray(part.output_max).reshape(-1)[3])
+        except Exception:  # noqa: BLE001
+            out_max_rot = 0.5
+    authority = max(out_max_rot * dt, 1e-6)
+    grasp_err0 = float(parallel_jaw_error(frozen_rot_exec, rot_now)["grasp_rad"])
+    needed = int(grasp_err0 / authority) + 1
+    align_steps = int(min(max(ALIGN_STEPS, needed + ALIGN_MARGIN_STEPS), ALIGN_MAX_STEPS))
+    out["align_plan"] = {
+        "planned_rot_error_rad": round(planned_rad, 6),
+        "half_turn_rot_error_rad": round(half_rad, 6),
+        "chosen": "half_turn" if use_half else "planned",
+        "grasp_error_rad": round(grasp_err0, 6),
+        "osc_rot_authority_rad_per_step": round(authority, 6),
+        "steps_needed_by_authority": needed,
+        "align_steps": align_steps,
+        "align_steps_floor": ALIGN_STEPS,
+        "align_steps_cap": ALIGN_MAX_STEPS,
+        "note": ("step budget is sized from the measured grasp-orientation error and the "
+                 "frozen OSC rotation authority; no tolerance is changed"),
+    }
     out["events"] = [{
         "event": "target_frozen",
         "chosen_rim": chosen_name,
@@ -1100,10 +1309,18 @@ def execute_pinch(env, *, require_cheese: bool, rest_z: float,
             if goal_w is not None and prev_goal is not None:
                 goal_vel = _r((goal_w - prev_goal) / dt)
             contacts = _robot_contacts(env)
-            axis = _axis_errors(env, frozen_target, target_rot)
+            axis = _axis_errors(env, frozen_target, frozen_rot_exec)
             if phase_name == "descend" and not seen_contact["hit"] and contacts:
                 seen_contact["hit"] = True
                 phase("first_contact", n_contacts=len(contacts))
+            official_now = [c for c in contacts if c.get("official_finger_body")]
+            if first_official["step"] is None and official_now:
+                first_official["step"] = row.get("i")
+                first_official["sim_action_count"] = row.get("sim_action_count")
+                first_official["phase"] = phase_name
+                phase("first_official_finger_contact",
+                      n_contacts=len(official_now),
+                      geoms=[c.get("other_geom") for c in official_now])
             trace.append({
                 "phase": phase_name,
                 "i": row.get("i"),
@@ -1115,6 +1332,7 @@ def execute_pinch(env, *, require_cheese: bool, rest_z: float,
                     "tangent_m": round(float(axis["tangent_m"]), 6),
                     "vertical_m": round(float(axis["vertical_m"]), 6),
                     "site_x_dot_target_x": round(float(axis["site_x_dot_target_x"]), 6),
+                    "parallel_jaw_grasp_rad": round(float(axis["parallel_jaw"]["grasp_rad"]), 6),
                 },
                 "action": row.get("action"),
                 "controller_goal": goal,
@@ -1148,14 +1366,31 @@ def execute_pinch(env, *, require_cheese: bool, rest_z: float,
 
     def abort_if_drift(_row: dict) -> str | None:
         bowl_now = goals.body_pos(env, "akita_black_bowl_1")
+        bowl_xy = None
         if bowl0 is not None and bowl_now is not None:
-            shift = float(np.linalg.norm(np.asarray(bowl_now)[:2] - np.asarray(bowl0)[:2]))
-            if shift > BOWL_PUSH_MAX_M:
-                return "bowl_pushed"
+            bowl_xy = float(np.linalg.norm(np.asarray(bowl_now)[:2] - np.asarray(bowl0)[:2]))
         rim_now = _geom_pos(env, chosen_name)
-        if rim_now is not None and float(np.linalg.norm(rim_now - frozen_rim)) > BOWL_PUSH_MAX_M:
-            return "target_geom_drift"
-        return None
+        rim_shift = None if rim_now is None else float(np.linalg.norm(rim_now - frozen_rim))
+        triggered = bool((bowl_xy is not None and bowl_xy > BOWL_PUSH_MAX_M)
+                         or (rim_shift is not None and rim_shift > BOWL_PUSH_MAX_M))
+        if not triggered:
+            return None
+        radius = None
+        if bowl0 is not None:
+            radius = float(np.linalg.norm((frozen_rim - np.asarray(bowl0))[:2]))
+        report = classify_drift(
+            bowl=_bowl_change(bowl0_pose, _body_pose(env, "akita_black_bowl_1")),
+            rim_shift_m=rim_shift, rim_radius_m=radius,
+            first_official_contact=first_official["step"], drift_step=_row.get("i"))
+        drift.update({
+            "triggered": True,
+            "step": _row.get("i"),
+            "sim_action_count": _row.get("sim_action_count"),
+            "phase": drift.get("phase") or None,
+            "report": report,
+        })
+        out["drift"] = dict(drift)
+        return str(report["class"])
 
     if established is not None:
         trace.extend(established.get("trace") or [])
@@ -1207,24 +1442,44 @@ def execute_pinch(env, *, require_cheese: bool, rest_z: float,
 
     _tag_phase(env, "align")
     align = servo_toward(
-        env, hover, target_rot, gripper=0.0, max_steps=ALIGN_STEPS,
-        pos_tol_m=TOL_JAW_M, rot_tol_rad=0.08,
+        env, hover, frozen_rot_exec, gripper=0.0, max_steps=align_steps,
+        pos_tol_m=TOL_JAW_M, rot_tol_rad=ALIGN_ROT_TOL_RAD,
         stall_window=STALL_WINDOW, stall_eps_m=STALL_EPS_M,
         log=record("align"), abort_fn=abort_if_drift, gripper_fn=gripper_fn)
     phase("aligned_open", servo_reason=align.get("reason"), servo_steps=align.get("steps"))
     stop_reasons = {"bowl_pushed", "target_geom_drift", "aperture_drift",
-                    "aperture_unreadable", "aperture_target_overwritten"}
+                    "aperture_unreadable", "aperture_target_overwritten",
+                    "bowl_translated_by_contact", "bowl_rotated_by_contact",
+                    "bowl_rotated_without_measured_contact",
+                    "rim_reference_moved_bowl_static", "align_not_converged"}
+    # Alignment is a precondition, not a suggestion: a hand that arrives with the
+    # wrong yaw sweeps the rim sideways on the way down.  Measure it and stop if
+    # it did not converge, rather than descending into the bowl and calling the
+    # resulting bowl motion a "target drift".
+    align_measured = parallel_jaw_error(frozen_rot_exec, _site(env)[1])
+    align_ok = bool(align_measured["grasp_rad"] <= ALIGN_ROT_TOL_RAD)
+    out["align_check"] = {
+        **align_measured,
+        "command": "half_turn" if use_half else "planned",
+        "tolerance_rad": ALIGN_ROT_TOL_RAD,
+        "aligned": align_ok,
+        "servo_reason": align.get("reason"),
+        "servo_steps": align.get("steps"),
+        "servo_budget": align_steps,
+    }
     stopped = align.get("reason") in stop_reasons
     if stopped:
         descend = {"reason": align.get("reason"), "steps": 0, "ok": False}
+    elif not align_ok:
+        descend = {"reason": "align_not_converged", "steps": 0, "ok": False}
     else:
         _tag_phase(env, "descend")
         descend = servo_toward(
-            env, frozen_target, target_rot, gripper=0.0, max_steps=DESCEND_STEPS,
-            pos_tol_m=TOL_VERTICAL_M, rot_tol_rad=0.08,
+            env, frozen_target, frozen_rot_exec, gripper=0.0, max_steps=DESCEND_STEPS,
+            pos_tol_m=TOL_VERTICAL_M, rot_tol_rad=ALIGN_ROT_TOL_RAD,
             stall_window=STALL_WINDOW, stall_eps_m=STALL_EPS_M,
             log=record("descend"), abort_fn=abort_if_drift, gripper_fn=gripper_fn)
-    errors = _axis_errors(env, target, target_rot)
+    errors = _axis_errors(env, target, frozen_rot_exec)
     sweep = sweep_report(env, plan["chosen_rim"])
     bowl1 = goals.body_pos(env, "akita_black_bowl_1")
     pushed = None
@@ -1242,6 +1497,8 @@ def execute_pinch(env, *, require_cheese: bool, rest_z: float,
         "errors": {k: (round(v, 6) if isinstance(v, float) else _r(v) if k == "tcp" else v)
                    for k, v in errors.items()},
         "sweep": sweep,
+        "align_check": out.get("align_check"),
+        "drift": drift.get("report"),
         "bowl_xy_shift_m": None if pushed is None else round(pushed, 6),
         "push_ok": bool(push_ok),
         "aborted": bool(aborted),
@@ -1286,7 +1543,7 @@ def execute_pinch(env, *, require_cheese: bool, rest_z: float,
 
     _tag_phase(env, "close")
     close = servo_toward(
-        env, frozen_target, target_rot, gripper=1.0, max_steps=CLOSE_STEPS,
+        env, frozen_target, frozen_rot_exec, gripper=1.0, max_steps=CLOSE_STEPS,
         stop_when_reached=False, pos_tol_m=0.004, log=watch("close"))
     contacts = _pair_contacts(env)
     official = grasp_mod.bowl_contact_pairs(env)
@@ -1310,7 +1567,7 @@ def execute_pinch(env, *, require_cheese: bool, rest_z: float,
                             len(pad_hits), True)
         # Open and leave the bowl.  A second close is not attempted here:
         # the sweep was already true, so another squeeze is not new geometry.
-        servo_toward(env, target + np.array([0.0, 0.0, 0.02]), target_rot,
+        servo_toward(env, target + np.array([0.0, 0.0, 0.02]), frozen_rot_exec,
                      gripper=-1.0, max_steps=16, pos_tol_m=0.008)
         out.update(ok=False, lifted=False, failure_class=failure or "C",
                    reason="close_without_pad_bowl_contact", grasp_confirmed=False,
@@ -1320,11 +1577,11 @@ def execute_pinch(env, *, require_cheese: bool, rest_z: float,
 
     lift_pos = frozen_target + np.array([0.0, 0.0, LIFT_M])
     _tag_phase(env, "lift")
-    lift = servo_toward(env, lift_pos, target_rot, gripper=1.0, max_steps=30,
+    lift = servo_toward(env, lift_pos, frozen_rot_exec, gripper=1.0, max_steps=30,
                         pos_tol_m=0.008, stop_when_reached=True, log=watch("lift"))
     out["events"].append({"event": "lift", "sim_action_count": int(getattr(env, "sim_action_count", -1))})
     _tag_phase(env, "hold")
-    hold = servo_toward(env, lift_pos, target_rot, gripper=1.0, max_steps=12,
+    hold = servo_toward(env, lift_pos, frozen_rot_exec, gripper=1.0, max_steps=12,
                         stop_when_reached=False, pos_tol_m=0.015, log=watch("hold"))
     phase("test_lift")
     bowl = goals.body_pos(env, "akita_black_bowl_1")

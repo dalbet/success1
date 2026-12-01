@@ -912,6 +912,11 @@ class Chain:
                                stage=stage_id, level=entry_pre["level"],
                                why=entry_pre["why"], charged=False)
             return out
+        # A stage is charged when formal task planning for it starts, which is
+        # here: after the state and entry checks, before any separation, plan or
+        # physical step.  A plan that fails is still a stage that was spent.
+        if out["charge"] is None:
+            out["charge"] = self._charge(self._charge_id(stage_id))
         if stage_id == "bowl_to_stove":
             from .geometric_grasp import separate_gripper_from_cheese
             self._set_phase(stage_id, "separation", "geometric_skill")

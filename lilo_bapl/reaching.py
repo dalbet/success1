@@ -318,16 +318,30 @@ class ReachingModule:
         if not plan.get("ok"):
             return {"ok": False, "reason": "no_plan", "plan_ok": False}
         approach = plan.get("approach") or {}
-        # The task-pose check belongs to a reused reference path. Bowl, transport
-        # and stove connectors keep the path-end decision they already had.
-        task_pose = plan.get("planner") in ("evidence_reference_path", "reference_path_adapted")
+        # One entry contract for every planner.  The question "is the arm at the
+        # pose this skill was asked for" is not answered differently because the
+        # joints came from a reused reference path or from a Cartesian path; the
+        # path-end question is recorded next to it, not used in its place.
         run = execute_joint_path(self.env, plan["path"], gripper=gripper,
                                 max_steps=self.max_steps, log=log,
                                 tcp_tol_m=self.tcp_tol_m, rot_tol_rad=self.rot_tol_rad,
                                 final_settle_steps=self.final_settle_steps,
                                 final_tol_m=self.final_tol_m,
-                                task_pos=approach.get("approach_pos") if task_pose else None,
-                                task_rot=approach.get("approach_rot") if task_pose else None)
+                                task_pos=approach.get("approach_pos"),
+                                task_rot=approach.get("approach_rot"))
+        run["entry_contract"] = {
+            "id": "task_pose",
+            "applies_to_planner": plan.get("planner"),
+            "pos_tol_m": float(self.tcp_tol_m),
+            "rot_tol_rad": float(self.rot_tol_rad),
+            "planned_end_task_pos_error_m": run.get("planned_end_task_pos_error_m"),
+            "planned_end_task_rot_error_rad": run.get("planned_end_task_rot_error_rad"),
+            "actual_task_pos_error_m": run.get("task_pos_error_m"),
+            "actual_task_rot_error_rad": run.get("task_rot_error_rad"),
+            "reached_path_end": run.get("reached_path_end"),
+            "reached_task_target": run.get("reached_task_target"),
+            "path_type_is_not_an_exemption": True,
+        }
         # Re-check what actually happened, not what was planned.  The same
         # declared grasp target is excluded here, so the executed-path check
         # asks the same question the plan asked.

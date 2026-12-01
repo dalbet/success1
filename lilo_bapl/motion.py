@@ -1511,7 +1511,18 @@ def execute_joint_path(env, path, *, gripper: float = 1.0, max_steps: int = 320,
     task_pos_err = None
     task_rot_err = None
     reached_task_target = None
+    planned_task_pos_err = None
+    planned_task_rot_err = None
     if task_pos is not None and task_rot is not None:
+        # Two different claims, recorded apart for every planner:
+        #   * where the planned path ends, versus where the task asked for;
+        #   * where the arm actually stopped, versus the planned path end.
+        # Only the second one is tracking.  A path that ends somewhere other
+        # than the task pose has not reached the task, whatever its type.
+        task_pos_arr = np.asarray(task_pos, dtype=np.float64).reshape(3)
+        task_rot_arr = np.asarray(task_rot, dtype=np.float64).reshape(3, 3)
+        planned_task_pos_err = float(np.linalg.norm(goal_pos - task_pos_arr))
+        planned_task_rot_err = float(np.linalg.norm(_rotvec(goal_rot, task_rot_arr)))
         task_pos_err = float(np.linalg.norm(
             final_pos - np.asarray(task_pos, dtype=np.float64).reshape(3)))
         task_rot_err = float(np.linalg.norm(_rotvec(
@@ -1537,6 +1548,21 @@ def execute_joint_path(env, path, *, gripper: float = 1.0, max_steps: int = 320,
         "reached_task_target": reached_task_target,
         "task_pos_error_m": None if task_pos_err is None else round(task_pos_err, 6),
         "task_rot_error_rad": None if task_rot_err is None else round(task_rot_err, 6),
+        "planned_end_task_pos_error_m": (None if planned_task_pos_err is None
+                                         else round(planned_task_pos_err, 6)),
+        "planned_end_task_rot_error_rad": (None if planned_task_rot_err is None
+                                           else round(planned_task_rot_err, 6)),
+        "task_goal": {
+            "pos": None if task_pos is None else [float(v) for v in np.asarray(task_pos).reshape(3)],
+            "rot": None if task_rot is None else [float(v) for v in np.asarray(task_rot).reshape(-1)],
+            "path_end_pos": [float(v) for v in np.asarray(goal_pos).reshape(3)],
+            "path_end_rot": [float(v) for v in np.asarray(goal_rot).reshape(-1)],
+            "definition": {
+                "planned_end_task": "FK of the planned last joint node versus the requested task pose",
+                "task_actual": "measured TCP after settle versus the requested task pose",
+                "path_end_actual": "measured TCP after settle versus the planned path end",
+            },
+        },
         "aborted": bool(abort_reason),
         "reason": reason,
         "steps": steps,
