@@ -719,6 +719,75 @@ def _reference_endpoint(shadow, q_last) -> tuple[np.ndarray, np.ndarray]:
             np.asarray(rot, dtype=np.float64).reshape(3, 3).copy())
 
 
+def _cartesian_from_seed(collision: CollisionModel, q_seed, target_pos, target_rot, *,
+                          terminal_policy, terminal_zone_m, q_goal=None,
+                          resolution_m: float = 0.008) -> dict:
+    """Re-solve a straight TCP line that starts at ``q_seed`` rather than the live arm."""
+    shadow = collision.shadow
+    q_seed = np.asarray(q_seed, dtype=np.float64).reshape(ARM_JOINTS)
+    shadow.set_arm(q_seed)
+    shadow.forward()
+    start_pos, start_rot = shadow.site_pose()
+    start_pos = np.asarray(start_pos, dtype=np.float64).reshape(3)
+    start_rot = np.asarray(start_rot, dtype=np.float64).reshape(3, 3)
+    goal_pos = np.asarray(target_pos, dtype=np.float64).reshape(3)
+    goal_rot = np.asarray(target_rot, dtype=np.float64).reshape(3, 3)
+    distance = float(np.linalg.norm(goal_pos - start_pos))
+    samples = max(2, int(math.ceil(distance / max(resolution_m, 1e-6))))
+    rot_vec = _rotvec(start_rot, goal_rot)
+    q = q_seed.copy()
+    path = [q.copy()]
+    for index in range(1, samples + 1):
+        frac = index / samples
+        pos = start_pos + (goal_pos - start_pos) * frac
+        rot = start_rot @ _matrix_from_rotvec(rot_vec * frac)
+        seed = q if index < samples or q_goal is None else np.asarray(q_goal, dtype=np.float64)
+        ik = solve_ik(shadow, pos, rot, seed, max_iter=60, pos_tol=1.5e-3, rot_tol=0.02)
+        if not ik["ok"]:
+            return {"ok": False, "reason": f"ik_failed_at_sample_{index}", "samples": samples}
+        q = np.asarray(ik["q"], dtype=np.float64)
+        path.append(q.copy())
+    verified = collision.check_path(path, policy=terminal_policy, zone_m=terminal_zone_m)
+    return {"ok": bool(verified.get("ok")), "path": path, "path_check": verified,
+            "samples": samples, "line_length_m": round(distance, 6)}
+
+
+def _lifted_cartesian_suffix(collision: CollisionModel, q_free, target_pos, target_rot, *,
+                              terminal_policy, terminal_zone_m, q_goal) -> dict:
+    """Rise by the declared terminal-zone radius, cross, then descend.
+
+    The radius is the plan's existing terminal zone, shared by every initial
+    state. It is not an entry-gate change and not a per-init offset. The
+    lateral segment stays outside that zone and is checked with no contact
+    exemption. The descent is checked again with the terminal policy.
+    """
+    if terminal_zone_m is None or float(terminal_zone_m) <= 0.0:
+        return {"ok": False, "reason": "no_terminal_zone"}
+    lift = float(terminal_zone_m)
+    start_pos, start_rot = _reference_endpoint(collision.shadow, q_free)
+    goal_pos = np.asarray(target_pos, dtype=np.float64).reshape(3)
+    goal_rot = np.asarray(target_rot, dtype=np.float64).reshape(3, 3)
+    up = np.asarray([0.0, 0.0, lift], dtype=np.float64)
+    rise = _cartesian_from_seed(collision, q_free, start_pos + up, start_rot,
+                                terminal_policy=None, terminal_zone_m=None)
+    if not rise.get("ok"):
+        return {"ok": False, "reason": "rise_in_collision",
+                "rise": {k: v for k, v in rise.items() if k != "path"}, "lift_m": lift}
+    cross = _cartesian_from_seed(collision, rise["path"][-1], goal_pos + up, goal_rot,
+                                 terminal_policy=None, terminal_zone_m=None)
+    if not cross.get("ok"):
+        return {"ok": False, "reason": "crossing_in_collision",
+                "crossing": {k: v for k, v in cross.items() if k != "path"}, "lift_m": lift}
+    descend = _cartesian_from_seed(
+        collision, cross["path"][-1], goal_pos, goal_rot,
+        terminal_policy=terminal_policy, terminal_zone_m=lift, q_goal=q_goal)
+    if not descend.get("ok"):
+        return {"ok": False, "reason": "descent_in_collision",
+                "descent": {k: v for k, v in descend.items() if k != "path"}, "lift_m": lift}
+    path = list(rise["path"]) + list(cross["path"][1:]) + list(descend["path"][1:])
+    return {"ok": True, "path": path, "lift_m": lift}
+
+
 def _adapt_reference_endpoint(collision: CollisionModel, nodes, q_goal, target_pos,
                                target_rot, *, terminal_policy, terminal_zone_m,
                                goal_pos_tol_m, goal_rot_tol_rad) -> dict:
@@ -732,13 +801,49 @@ def _adapt_reference_endpoint(collision: CollisionModel, nodes, q_goal, target_p
     shadow = collision.shadow
     q_now = shadow.get_arm()
     try:
-        suffix = densify(nodes[-1], q_goal)
+        # The recorded tail may be legal only inside its own terminal zone.
+        # Those contacts are not free-space waypoints for a different target,
+        # so the prefix stops at the last node that is clear with no exemption.
+        free: list[np.ndarray] = []
+        for q in nodes:
+            reading = collision.check(np.asarray(q, dtype=np.float64), policy=None)
+            if not reading.get("ok"):
+                break
+            free.append(np.asarray(q, dtype=np.float64).copy())
+        if not free:
+            return {"ok": False, "reason": "reference_prefix_not_freespace",
+                    "dropped_terminal_nodes": len(nodes)}
+        suffix = densify(free[-1], q_goal)
         suffix_check = collision.check_path(suffix, policy=terminal_policy,
                                             zone_m=terminal_zone_m)
         if not suffix_check.get("ok"):
-            return {"ok": False, "reason": "adapted_suffix_in_collision",
-                    "suffix_check": suffix_check}
-        full = [np.asarray(q, dtype=np.float64).copy() for q in nodes]
+            cartesian = _cartesian_from_seed(
+                collision, free[-1], target_pos, target_rot,
+                terminal_policy=terminal_policy, terminal_zone_m=terminal_zone_m,
+                q_goal=q_goal)
+            if not cartesian.get("ok"):
+                lifted = _lifted_cartesian_suffix(
+                    collision, free[-1], target_pos, target_rot,
+                    terminal_policy=terminal_policy, terminal_zone_m=terminal_zone_m,
+                    q_goal=q_goal)
+                if not lifted.get("ok"):
+                    return {"ok": False, "reason": "adapted_suffix_in_collision",
+                            "suffix_check": suffix_check,
+                            "cartesian_suffix": {k: v for k, v in cartesian.items() if k != "path"},
+                            "lifted_suffix": {k: v for k, v in lifted.items() if k != "path"},
+                            "dropped_terminal_nodes": len(nodes) - len(free)}
+                suffix = lifted["path"]
+                suffix_check = collision.check_path(suffix, policy=terminal_policy,
+                                                    zone_m=terminal_zone_m)
+                if not suffix_check.get("ok"):
+                    return {"ok": False, "reason": "adapted_suffix_in_collision",
+                            "suffix_check": suffix_check,
+                            "lifted_suffix": {"lift_m": lifted.get("lift_m")},
+                            "dropped_terminal_nodes": len(nodes) - len(free)}
+            else:
+                suffix = cartesian["path"]
+                suffix_check = cartesian["path_check"]
+        full = [np.asarray(q, dtype=np.float64).copy() for q in free]
         full.extend(suffix[1:])
         full_check = collision.check_path(full, policy=terminal_policy,
                                           zone_m=terminal_zone_m)

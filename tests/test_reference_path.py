@@ -32,13 +32,20 @@ class _Arm:
 
 
 class _Collision:
-    def __init__(self, low, high):
+    def __init__(self, low, high, terminal_contact=None):
         self.shadow = _Arm()
         self.low = np.asarray(low, dtype=np.float64)
         self.high = np.asarray(high, dtype=np.float64)
+        self.terminal_contact = (None if terminal_contact is None
+                                 else np.asarray(terminal_contact, dtype=np.float64))
 
     def check(self, q, *, policy=None):
         q = np.asarray(q, dtype=np.float64)
+        if (self.terminal_contact is not None and policy is None
+                and np.linalg.norm(q[:3] - self.terminal_contact) < 1e-8):
+            return {"ok": False, "min_clearance_m": 0.0,
+                    "violations": [{"kind": "robot_obstacle_contact"}],
+                    "n_violations": 1}
         inside = bool(np.all(q[:3] > self.low) and np.all(q[:3] < self.high))
         return {"ok": not inside, "min_clearance_m": 0.0 if inside else 0.05,
                 "violations": ([{"kind": "clearance"}] if inside else []),
@@ -46,7 +53,7 @@ class _Collision:
 
     def check_path(self, path, *, policy=None, zone_m=None):
         for index, q in enumerate(path):
-            reading = self.check(q)
+            reading = self.check(q, policy=policy)
             if not reading["ok"]:
                 return {"ok": False, "first_bad_index": index, "n_points": len(path),
                         "violations": reading["violations"], "min_clearance_m": 0.0}
@@ -174,6 +181,35 @@ class ReferencePathTests(unittest.TestCase):
         self.assertTrue(result["endpoint_matches_target"])
         self.assertLessEqual(result["reference_endpoint"]["pos_error_m"], 0.01)
         self.assertLessEqual(result["reference_endpoint"]["rot_error_rad"], 0.1)
+
+    def test_terminal_contact_is_trimmed_before_the_new_suffix(self):
+        collision = _Collision(low=[5, 5, 5], high=[6, 6, 6],
+                               terminal_contact=[0.2, 0.1, 0.05])
+        recorded = [_q([0.0, 0.0, 0.0]), _q([0.15, 0.1, 0.05]), _q([0.2, 0.1, 0.05])]
+        result = motion.plan_to_pose(
+            collision, target_pos=[0.55, 0.0, 0.0], target_rot=np.eye(3),
+            reference_path=recorded, goal_pos_tol_m=0.01, goal_rot_tol_rad=0.1,
+            terminal_policy={"id": "test"}, terminal_zone_m=0.02)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["planner"], "reference_path_adapted")
+        self.assertLess(float(np.linalg.norm(
+            np.asarray(result["path"][-1][:3]) - np.asarray([0.55, 0.0, 0.0]))), 0.01)
+        for node in result["path"]:
+            self.assertGreater(float(np.linalg.norm(np.asarray(node[:3]) - np.asarray([0.2, 0.1, 0.05]))), 1e-6)
+
+    def test_low_obstacle_uses_the_declared_zone_as_a_lift(self):
+        wall = _Collision(low=[0.3, -0.2, -0.2], high=[0.5, 0.2, 0.015])
+        recorded = [_q([0.0, 0.0, 0.0]), _q([0.2, 0.0, 0.0])]
+        result = motion.plan_to_pose(
+            wall, target_pos=[0.7, 0.0, 0.0], target_rot=np.eye(3),
+            reference_path=recorded, goal_pos_tol_m=0.01, goal_rot_tol_rad=0.1,
+            terminal_policy={"id": "test"}, terminal_zone_m=0.02,
+            time_limit_s=0.05, max_nodes=20)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["planner"], "reference_path_adapted")
+        self.assertLess(float(np.linalg.norm(
+            np.asarray(result["path"][-1][:3]) - np.asarray([0.7, 0.0, 0.0]))), 0.01)
+        self.assertTrue(any(float(np.asarray(node)[2]) > 0.015 for node in result["path"]))
 
     def test_resolved_suffix_in_collision_is_not_reused(self):
         wall = _Collision(low=[0.3, -1.0, -1.0], high=[0.5, 1.0, 1.0])
