@@ -238,3 +238,106 @@ class ReferencePathTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class _TaskPoseEnv:
+    """TCP converges to a fixed point with identity rotation; no yaw dynamics.
+
+    The path end therefore sits a fixed angle away from any task rotation that
+    is not identity, which is exactly the "reached the path end, not the entry
+    condition" case.
+    """
+
+    def __init__(self, start, end):
+        self._tcp = np.asarray(start, dtype=np.float64)
+        self._end = np.asarray(end, dtype=np.float64)
+        self.data = type("D", (), {"qpos": np.zeros(7)})()
+        self.sim_action_count = 0
+        self.osc = type("O", (), {})()
+        self.osc.origin_pos = np.zeros(3)
+        self.osc.origin_ori = np.eye(3)
+        self.osc.output_max = np.asarray([0.05, 0.05, 0.05, 0.5, 0.5, 0.5])
+        self.osc.input_ref_frame = "base"
+        self.osc.input_type = "delta"
+        self.osc.goal_pos = self._tcp.copy()
+        self.osc.goal_ori = np.eye(3)
+
+    def tcp_pose(self):
+        return self._tcp.copy(), np.eye(3)
+
+    def shadow(self):
+        class Shadow:
+            def __init__(self):
+                self.q = np.zeros(7)
+
+            def set_arm(self, q):
+                self.q = np.asarray(q, dtype=np.float64)
+
+            def forward(self):
+                return None
+
+            def sync(self, data, *, zero_velocity=True):
+                return None
+
+            def site_pose(self):
+                return self.q[:3].copy(), np.eye(3)
+
+        return Shadow()
+
+    def arm_qpos(self):
+        return np.zeros(7)
+
+    def base_rotation(self):
+        return np.eye(3)
+
+    def osc_part(self):
+        return self.osc
+
+    def step(self, action):
+        self.sim_action_count += 1
+        self._tcp = self._tcp + 0.5 * (self._end - self._tcp)
+        self.osc.goal_pos = self._tcp.copy()
+        return {"terminated": False, "truncated": False,
+                "sim_action_count": self.sim_action_count}
+
+
+class TaskEntryContractTests(unittest.TestCase):
+    def test_path_end_is_not_the_entry_condition(self):
+        """Stopping on the path end must not pass when the task pose is elsewhere."""
+        start = [0.0, 0.0, 1.0]
+        end = [0.2, 0.0, 1.0]
+        env = _TaskPoseEnv(start, end)
+        yaw = motion._matrix_from_rotvec([0.0, 0.0, 0.15])
+        run = motion.execute_joint_path(
+            env, [_q(start), _q(end)], max_steps=12, tcp_tol_m=0.01,
+            rot_tol_rad=0.1, task_pos=end, task_rot=yaw)
+        self.assertTrue(run["reached_path_end"])
+        self.assertFalse(run["reached_task_target"])
+        self.assertFalse(run["ok"])
+        self.assertEqual(run["reason"], "task_target_not_reached")
+        self.assertGreater(run["task_rot_error_rad"], 0.14)
+        self.assertIsNotNone(run["planned_end_task_rot_error_rad"])
+        self.assertAlmostEqual(run["planned_end_task_rot_error_rad"], 0.15, places=6)
+        self.assertIsNotNone(run["loop_stop"])
+
+    def test_entry_condition_met_is_accepted(self):
+        start = [0.0, 0.0, 1.0]
+        end = [0.2, 0.0, 1.0]
+        env = _TaskPoseEnv(start, end)
+        run = motion.execute_joint_path(
+            env, [_q(start), _q(end)], max_steps=12, tcp_tol_m=0.01,
+            rot_tol_rad=0.1, task_pos=end, task_rot=np.eye(3))
+        self.assertTrue(run["reached_task_target"])
+        self.assertTrue(run["ok"])
+        self.assertEqual(run["loop_stop"], "path_end_and_entry")
+        self.assertLessEqual(run["planned_end_task_pos_error_m"], 1e-6)
+
+    def test_no_task_pose_keeps_the_path_end_contract(self):
+        start = [0.0, 0.0, 1.0]
+        end = [0.2, 0.0, 1.0]
+        env = _TaskPoseEnv(start, end)
+        run = motion.execute_joint_path(
+            env, [_q(start), _q(end)], max_steps=12, tcp_tol_m=0.01, rot_tol_rad=0.1)
+        self.assertTrue(run["ok"])
+        self.assertIsNone(run["reached_task_target"])
+        self.assertIsNone(run["planned_end_task_rot_error_rad"])

@@ -1454,6 +1454,24 @@ def execute_joint_path(env, path, *, gripper: float = 1.0, max_steps: int = 320,
                 return pos_err, rot_err, True
         return pos_err, rot_err, bool(step["terminated"] or step["truncated"])
 
+    task_pos_arr = None if task_pos is None else np.asarray(task_pos, dtype=np.float64).reshape(3)
+    task_rot_arr = None if task_rot is None else np.asarray(task_rot, dtype=np.float64).reshape(3, 3)
+
+    def entry_inside(pos_now, rot_now) -> tuple[bool, float | None, float | None]:
+        """Is the measured pose inside the declared skill-entry tolerance?
+
+        When a task pose is declared, that pose is the entry condition.  The
+        path-end tolerance is a tracking tolerance; stopping on it while the
+        path end is a few degrees away from the task pose would report arrival
+        at a pose the skill was not asked for.
+        """
+        if task_pos_arr is None or task_rot_arr is None:
+            return True, None, None
+        pos_gap = float(np.linalg.norm(pos_now - task_pos_arr))
+        rot_gap = float(np.linalg.norm(_rotvec_from_matrix(task_rot_arr @ rot_now.T)))
+        return (pos_gap <= float(tcp_tol_m) and rot_gap <= float(rot_tol_rad)), pos_gap, rot_gap
+
+    loop_stop = None
     while steps < max_steps:
         pos, rot = env.tcp_pose()
         pos = np.asarray(pos, dtype=np.float64).reshape(3)
@@ -1469,9 +1487,18 @@ def execute_joint_path(env, path, *, gripper: float = 1.0, max_steps: int = 320,
                 break
         wp_pos, wp_rot = tcp_waypoints[index]
         pos_err, rot_err, stopped = servo_step(wp_pos, wp_rot)
-        if index >= len(tcp_waypoints) - 1 and pos_err < tcp_tol_m and rot_err < rot_tol_rad:
-            reached = True
-            break
+        if index >= len(tcp_waypoints) - 1:
+            now_pos, now_rot = env.tcp_pose()
+            inside, task_pos_gap, task_rot_gap = entry_inside(
+                np.asarray(now_pos, dtype=np.float64).reshape(3),
+                np.asarray(now_rot, dtype=np.float64).reshape(3, 3))
+            if inside and pos_err < tcp_tol_m and rot_err < rot_tol_rad:
+                reached = True
+                loop_stop = "path_end_and_entry"
+                break
+            if task_pos_arr is not None and not inside:
+                loop_stop = {"task_pos_gap_m": round(float(task_pos_gap), 6),
+                             "task_rot_gap_rad": round(float(task_rot_gap), 6)}
         if stopped:
             stopped_run = True
             break
@@ -1546,6 +1573,7 @@ def execute_joint_path(env, path, *, gripper: float = 1.0, max_steps: int = 320,
         "ok": bool(reached),
         "reached_path_end": bool(reached_path_end),
         "reached_task_target": reached_task_target,
+        "loop_stop": loop_stop,
         "task_pos_error_m": None if task_pos_err is None else round(task_pos_err, 6),
         "task_rot_error_rad": None if task_rot_err is None else round(task_rot_err, 6),
         "planned_end_task_pos_error_m": (None if planned_task_pos_err is None
