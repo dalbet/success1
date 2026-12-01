@@ -77,6 +77,10 @@ ALIGN_MARGIN_STEPS = 10
 ALIGN_MAX_STEPS = 120
 # The alignment tolerance the geometric skill has always used for the wrist.
 ALIGN_ROT_TOL_RAD = 0.08
+# Measured realised yaw rate as a fraction of the nominal `output_max * dt`
+# authority (see plan_pinch: 0.0134 / 0.025 on C_6to1to7_r190_init2).  Used only
+# to size the alignment step budget; the tolerance itself is unchanged.
+OSC_ROT_TRACK_FRACTION = 0.5
 # A yaw or tilt moves a rim point of radius r by r * angle, so the rotation
 # that moves the rim by the existing 3 mm push bound is BOWL_PUSH_MAX_M / r.
 # Reported as a classification, never used to widen the push bound itself.
@@ -1354,7 +1358,15 @@ def execute_pinch(env, *, require_cheese: bool, rest_z: float,
             out_max_rot = float(np.asarray(part.output_max).reshape(-1)[3])
         except Exception:  # noqa: BLE001
             out_max_rot = 0.5
-    authority = max(out_max_rot * dt, 1e-6)
+    nominal_authority = max(out_max_rot * dt, 1e-6)
+    # `output_max * dt` is the OSC *normalised action clip*, not the yaw the arm
+    # actually resolves per step: with the frozen gains the realised yaw rate is
+    # a fraction of it.  Measured on C_6to1to7_r190_init2: 0.658 rad resolved in
+    # 49 align steps (0.0134 rad/step) while the nominal authority claimed
+    # 0.025 rad/step, so a legitimate 0.97 rad alignment was budgeted 49 steps
+    # and cut at 0.315 rad.  Size the budget with the conservative measured
+    # fraction so convergence, not the deadline, ends the servo.
+    authority = max(nominal_authority * OSC_ROT_TRACK_FRACTION, 1e-6)
     grasp_err0 = float(parallel_jaw_error(frozen_rot_exec, rot_now)["grasp_rad"])
     needed = int(grasp_err0 / authority) + 1
     align_steps = int(min(max(ALIGN_STEPS, needed + ALIGN_MARGIN_STEPS), ALIGN_MAX_STEPS))
@@ -1363,6 +1375,8 @@ def execute_pinch(env, *, require_cheese: bool, rest_z: float,
         "half_turn_rot_error_rad": round(half_rad, 6),
         "chosen": "half_turn" if use_half else "planned",
         "grasp_error_rad": round(grasp_err0, 6),
+        "osc_rot_authority_nominal_rad_per_step": round(nominal_authority, 6),
+        "osc_rot_track_fraction": OSC_ROT_TRACK_FRACTION,
         "osc_rot_authority_rad_per_step": round(authority, 6),
         "steps_needed_by_authority": needed,
         "align_steps": align_steps,
@@ -1550,6 +1564,10 @@ def execute_pinch(env, *, require_cheese: bool, rest_z: float,
         "servo_reason": align.get("reason"),
         "servo_steps": align.get("steps"),
         "servo_budget": align_steps,
+        "achieved_rad_per_step": (
+            None if not align.get("steps") else round(
+                (grasp_err0 - float(align_measured["grasp_rad"]))
+                / max(1, int(align.get("steps"))), 6)),
     }
     stopped = align.get("reason") in stop_reasons
     if stopped:
