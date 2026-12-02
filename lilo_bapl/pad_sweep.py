@@ -1512,6 +1512,46 @@ def _yaw_tilt(quat_wxyz) -> dict:
     return {"yaw_rad": round(yaw, 6), "tilt_rad": round(tilt, 6)}
 
 
+def _relative_rotation(q0_wxyz, q1_wxyz) -> dict:
+    """Rotation that takes q0 to q1: angle, axis and its yaw/tilt split.
+
+    ``2*arccos(|w|)`` is the *absolute* angle of a single quaternion from
+    identity.  It is not a change, and comparing it with a change bound makes
+    every body whose rest frame is not identity-aligned look rotated from the
+    first step: init1's bowl rests at w=0.7437, i.e. 1.4645 rad from identity,
+    which is 23x the 0.0637 rad bound.  The change is the angle of
+    ``q1 * q0^-1``.
+    """
+    if q0_wxyz is None or q1_wxyz is None:
+        return {"available": False}
+    a = np.asarray(q0_wxyz, dtype=np.float64).reshape(4)
+    b = np.asarray(q1_wxyz, dtype=np.float64).reshape(4)
+    if np.linalg.norm(a) < 1e-9 or np.linalg.norm(b) < 1e-9:
+        return {"available": False}
+    a = a / np.linalg.norm(a)
+    b = b / np.linalg.norm(b)
+    w0, x0, y0, z0 = (float(v) for v in a)
+    w1, x1, y1, z1 = (float(v) for v in b)
+    # q_rel = q1 * conj(q0)
+    w = w1 * w0 + x1 * x0 + y1 * y0 + z1 * z0
+    x = -w1 * x0 + x1 * w0 - y1 * z0 + z1 * y0
+    y = -w1 * y0 + x1 * z0 + y1 * w0 - z1 * x0
+    z = -w1 * z0 - x1 * y0 + y1 * x0 + z1 * w0
+    if w < 0.0:
+        w, x, y, z = -w, -x, -y, -z
+    angle = float(2.0 * np.arccos(max(-1.0, min(1.0, w))))
+    vec = np.array([x, y, z], dtype=np.float64)
+    n = float(np.linalg.norm(vec))
+    axis = None if n < 1e-9 else [round(float(v), 6) for v in (vec / n)]
+    return {
+        "available": True,
+        "angle_rad": round(angle, 6),
+        "axis": axis,
+        "yaw_rad": round(float(np.arctan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))), 6),
+        "tilt_rad": round(float(2.0 * np.arccos(min(1.0, abs(w)))), 6),
+    }
+
+
 def _bowl_change(before: dict | None, after: dict | None) -> dict:
     """Translation, yaw and tilt of the bowl between two readings."""
     if not before or not after or before.get("pos") is None or after.get("pos") is None:
@@ -1523,6 +1563,7 @@ def _bowl_change(before: dict | None, after: dict | None) -> dict:
     yaw_delta = None
     if y0["yaw_rad"] is not None and y1["yaw_rad"] is not None:
         yaw_delta = round(float((y1["yaw_rad"] - y0["yaw_rad"] + np.pi) % (2.0 * np.pi) - np.pi), 6)
+    rel = _relative_rotation(before.get("quat_wxyz"), after.get("quat_wxyz"))
     return {
         "available": True,
         "xy_shift_m": round(float(np.linalg.norm((p1 - p0)[:2])), 6),
@@ -1534,6 +1575,14 @@ def _bowl_change(before: dict | None, after: dict | None) -> dict:
         "yaw_delta_rad": yaw_delta,
         "tilt_from_rad": y0["tilt_rad"],
         "tilt_to_rad": y1["tilt_rad"],
+        # absolute tilt of each reading; kept for continuity, never compared
+        # with the change bound (see _relative_rotation).
+        "tilt_abs_from_rad": y0["tilt_rad"],
+        "tilt_abs_to_rad": y1["tilt_rad"],
+        "rel_rot_rad": rel.get("angle_rad"),
+        "rel_rot_axis": rel.get("axis"),
+        "rel_yaw_rad": rel.get("yaw_rad"),
+        "rel_tilt_rad": rel.get("tilt_rad"),
     }
 
 
@@ -1549,12 +1598,17 @@ def classify_drift(*, bowl: dict, rim_shift_m: float | None, rim_radius_m: float
         return {"class": "unavailable", "why": "bowl_pose_unavailable"}
     xy = float(bowl["xy_shift_m"])
     yaw = bowl.get("yaw_delta_rad")
-    tilt = bowl.get("tilt_to_rad")
+    tilt_abs = bowl.get("tilt_to_rad")
+    # The change, not the absolute quaternion angle.  init1's bowl rests at
+    # 1.4645 rad from identity, so comparing tilt_to_rad with the change bound
+    # classified a 0.005 deg wobble as a 1.46 rad rotation.
+    rel = bowl.get("rel_rot_rad")
+    rel_axis = bowl.get("rel_rot_axis")
     rot_bound = None
     if rim_radius_m and rim_radius_m > 1e-6:
         rot_bound = round(float(BOWL_PUSH_MAX_M / rim_radius_m), 6)
     rotation_seen = bool(yaw is not None and rot_bound is not None and abs(yaw) > rot_bound)
-    if tilt is not None and rot_bound is not None and tilt > rot_bound:
+    if rel is not None and rot_bound is not None and rel > rot_bound:
         rotation_seen = True
     contact_before = bool(first_official_contact is not None and drift_step is not None
                           and int(first_official_contact) <= int(drift_step))
@@ -1570,7 +1624,11 @@ def classify_drift(*, bowl: dict, rim_shift_m: float | None, rim_radius_m: float
         "class": cls,
         "bowl_xy_shift_m": xy,
         "bowl_yaw_delta_rad": yaw,
-        "bowl_tilt_rad": tilt,
+        "bowl_tilt_rad": tilt_abs,
+        "bowl_tilt_abs_rad": tilt_abs,
+        "bowl_rel_rot_rad": rel,
+        "bowl_rel_rot_axis": rel_axis,
+        "bowl_rel_tilt_rad": bowl.get("rel_tilt_rad"),
         "rim_shift_m": None if rim_shift_m is None else round(float(rim_shift_m), 6),
         "rim_radius_m": None if rim_radius_m is None else round(float(rim_radius_m), 6),
         "rotation_bound_rad": rot_bound,
