@@ -926,7 +926,16 @@ class Chain:
             self.journal.write("finger_cheese_separation", stage=stage_id, **{
                 k: v for k, v in separation.items() if k != "remaining"})
             if separation.get("moved"):
-                out["charge"] = self._charge(self._charge_id(stage_id))
+                # The separation is this stage's first physical action, not a
+                # separate stage: it is already inside this unit's step ledger.
+                # Charging the same id again raises ``already charged`` and
+                # aborted the whole chain in r193/init2 before the grasp was
+                # even planned, so the unit is recorded, not re-spent.
+                out["separation_charged"] = "inside_stage_unit"
+                self.journal.write("separation_accounting", stage=stage_id,
+                                   charge_id=self._charge_id(stage_id),
+                                   charged_again=False,
+                                   why="one stage unit covers this stage's separation and grasp")
                 if prior is not None:
                     again = goals.evaluate_atom(self.env, prior["atom_def"])
                     out["prior_after_separation"] = again
