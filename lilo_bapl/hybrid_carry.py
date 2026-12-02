@@ -74,6 +74,33 @@ CARRY_VARIANT_TIME_LIMIT_S = 2.5
 #: deterministic random IK seeds per candidate (see _segment_seeds)
 CARRY_RANDOM_SEEDS = 64
 
+#: Fractions of the straight TCP line from the live grasp to above the stove,
+#: used by the waypoint ladder.  A single long hop leaves a 7-D RRT with the
+#: whole move to solve at once; r196/init1e's ``direct_transfer`` attempts all
+#: ended in ``node_or_time_limit`` for exactly that reason.
+CARRY_LADDER_FRACS = (0.5, 1.0)
+
+#: Planner budget for one ladder rung.  A rung is a short move, so it needs
+#: less than the whole-segment budget; the goal, the corridor clearance and the
+#: terminal policy are the same ones every other candidate is judged by.
+CARRY_LADDER_TIME_LIMIT_S = 6.0
+
+
+def _interp_rot(rot_a, rot_b, t: float) -> np.ndarray:
+    """Rotation part-way from ``rot_a`` to ``rot_b`` (world-frame axis-angle)."""
+    a = np.asarray(rot_a, dtype=np.float64).reshape(3, 3)
+    b = np.asarray(rot_b, dtype=np.float64).reshape(3, 3)
+    rv = np.asarray(motion_mod._rotvec(a, b), dtype=np.float64).reshape(3)
+    ang = float(np.linalg.norm(rv))
+    if ang < 1e-9:
+        return b.copy()
+    k = rv / ang
+    th = ang * float(t)
+    kx = np.array([[0.0, -k[2], k[1]],
+                   [k[2], 0.0, -k[0]],
+                   [-k[1], k[0], 0.0]], dtype=np.float64)
+    return (np.eye(3) + math.sin(th) * kx + (1.0 - math.cos(th)) * (kx @ kx)) @ a
+
 
 def _yaw_variant(rot, deg: float) -> np.ndarray:
     """Rotate a pose about the world z axis, keeping the object level."""
@@ -543,6 +570,7 @@ def execute_loaded_carry(env, *, reaching, prior_atom: dict | None,
     joint_high = np.asarray(shadow.joint_high, dtype=np.float64).reshape(7)
     out["start_q"] = [round(float(v), 6) for v in q_now]
     out["start_tcp"] = [round(float(v), 6) for v in np.asarray(env.tcp_pose()[0]).reshape(3)]
+    tcp_rot_now = np.asarray(env.tcp_pose()[1], dtype=np.float64).reshape(3, 3)
 
     def plan_segment(label, tcp_pos, tcp_rot, seed, *, time_limit_s=None, waiver=False,
                      n_random=None):
@@ -631,6 +659,57 @@ def execute_loaded_carry(env, *, reaching, prior_atom: dict | None,
                                   "why": "declared heading first, then quarter turns; "
                                          "the first plan that is clear and reachable wins"}
     if chosen is None:
+        # The upright lift is one goal among several.  r196/init1e measured why
+        # it can be unreachable from a live grasp: of 400 neutral IK seeds for
+        # that one pose, 200 converge and *none* can stand there without a
+        # forbidden contact (the wrist sits on the wine rack / wine bottle), so
+        # no seed count fixes it.  What is reachable is the transfer itself --
+        # recorded offline at 27 of 61 clean seeds for the pose above the stove
+        # in the grasped tilt.  So try that transfer as a ladder of short hops in
+        # TCP space, with the same corridor clearance and the same terminal
+        # policy per rung: horizontally toward the stove in the grasped tilt,
+        # then turn the bowl level at that height, then descend.  This is a goal
+        # choice for this geometric skill, not a threshold change.
+        ladder_rows = []
+        tcp_start = np.asarray(out["start_tcp"], dtype=np.float64).reshape(3)
+        for yaw_deg in CARRY_YAW_VARIANTS_DEG:
+            rot_lvl = _yaw_variant(up_rot, yaw_deg)
+            tcp_hover, _ = tcp_for_bowl_pose(payload, place_pos, rot_lvl)
+            tcp_down, _ = tcp_for_bowl_pose(payload, down_pos, rot_lvl)
+            rungs = [(f"ladder_{int(round(float(frac) * 100)):03d}",
+                      tcp_start + (tcp_hover - tcp_start) * float(frac),
+                      tcp_rot_now)
+                     for frac in CARRY_LADDER_FRACS]
+            # turn the bowl level in place at that height, then descend onto the
+            # stove; every rung after the first starts from the previous path end
+            rungs.append(("ladder_level", tcp_hover, rot_lvl))
+            rungs.append(("descend", tcp_down, rot_lvl))
+            row = {"yaw_deg": float(yaw_deg), "ok": False, "segments": []}
+            ladder_rows.append(row)
+            segs = []
+            seed = q_now
+            failed = None
+            for label, pos_i, rot_i in rungs:
+                planned = plan_segment(label, pos_i, rot_i, seed,
+                                       time_limit_s=CARRY_LADDER_TIME_LIMIT_S,
+                                       waiver=(not segs))
+                row["segments"].append(_segment_row(planned))
+                if not planned.get("ok"):
+                    failed = (label, planned)
+                    break
+                segs.append(planned)
+                seed = np.asarray(planned["path"][-1], dtype=np.float64)
+            if failed is not None:
+                row["reason"] = f"plan_failed:{failed[0]}:{failed[1].get('reason')}"
+                row["failed_plan"] = {k: v for k, v in failed[1].items() if k != "path"}
+                continue
+            row["ok"] = True
+            chosen = {"yaw_deg": float(yaw_deg), "lift_extra_m": None,
+                      "paths": segs, "rot": rot_lvl, "bowl_z": float(bowl_now[2]),
+                      "ladder": True}
+            break
+        out["ladder_attempts"] = ladder_rows
+    if chosen is None:
         # A lift the whole arm cannot make is not the only way to the stove: the
         # grasp already raised the bowl clear of the table, so try the transfer
         # straight to above the stove, judged by the same clearance and the same
@@ -649,22 +728,25 @@ def execute_loaded_carry(env, *, reaching, prior_atom: dict | None,
                           "direct_transfer": True}
                 break
         out["direct_transfer_attempts"] = direct_rows
-        if chosen is None:
-            last = next((r for r in reversed(carry_attempts) if r.get("reason")), {})
-            out["reason"] = f"plan_failed:carry:{last.get('reason')}"
-            # copy, never alias: ``attempts`` below contains the row whose own
-            # ``failed_plan`` is this dict, and aliasing it made the evidence
-            # writer raise "Circular reference detected" (r196/init1c stage 2)
-            out["failed_plan"] = copy.deepcopy(last.get("failed_plan") or {})
-            out["failed_plan"].update({"segment": "upright",
-                                       "attempts": copy.deepcopy(carry_attempts[-6:]),
-                                       "yaw_deg": last.get("yaw_deg")})
-            return out
-        out["transport_yaw_deg"] = chosen["yaw_deg"]
+    if chosen is None:
+        last = next((r for r in reversed(carry_attempts) if r.get("reason")), {})
+        out["reason"] = f"plan_failed:carry:{last.get('reason')}"
+        # copy, never alias: ``attempts`` below contains the row whose own
+        # ``failed_plan`` is this dict, and aliasing it made the evidence
+        # writer raise "Circular reference detected" (r196/init1c stage 2)
+        out["failed_plan"] = copy.deepcopy(last.get("failed_plan") or {})
+        out["failed_plan"].update({"segment": "upright",
+                                   "attempts": copy.deepcopy(carry_attempts[-6:]),
+                                   "yaw_deg": last.get("yaw_deg")})
+        return out
+    out["transport_yaw_deg"] = chosen["yaw_deg"]
+    if chosen.get("ladder"):
+        out["upright_lift_extra_m"] = None
+        out["upright_lift_skipped"] = "waypoint_ladder"
+    elif chosen.get("direct_transfer"):
         out["upright_lift_extra_m"] = None
         out["upright_lift_skipped"] = "direct_transfer"
     else:
-        out["transport_yaw_deg"] = chosen["yaw_deg"]
         out["upright_lift_extra_m"] = round(float(chosen["lift_extra_m"]), 6)
         out["upright_lift_skipped"] = None
     paths = chosen["paths"]
