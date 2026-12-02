@@ -895,8 +895,100 @@ def mujoco_name(raw, geom_name: str) -> int:
     return int(mujoco.mj_name2id(raw, mujoco.mjtObj.mjOBJ_GEOM, geom_name))
 
 
+def _arm_contacts(shadow) -> list[dict]:
+    """Robot geoms against the scene's static structure, at the current shadow pose.
+
+    ``_envelope_clear`` only looks at the hand and only at the task objects, so a
+    wrist inside the wooden cabinet's top board reads as clear there.  This reads
+    MuJoCo's own narrow phase instead: every contact that has one robot geom and
+    one non-robot geom is reported, and the caller decides what a grasp may
+    touch (the bowl it closes on).  Fixtures are never allowed.
+    """
+    import mujoco
+    raw, data = shadow.raw, shadow.data
+    rows = []
+    for i in range(int(data.ncon)):
+        contact = data.contact[i]
+        g1, g2 = int(contact.geom1), int(contact.geom2)
+        n1 = mujoco.mj_id2name(raw, mujoco.mjtObj.mjOBJ_GEOM, g1) or ""
+        n2 = mujoco.mj_id2name(raw, mujoco.mjtObj.mjOBJ_GEOM, g2) or ""
+        b1 = mujoco.mj_id2name(raw, mujoco.mjtObj.mjOBJ_BODY, int(raw.geom_bodyid[g1])) or ""
+        b2 = mujoco.mj_id2name(raw, mujoco.mjtObj.mjOBJ_BODY, int(raw.geom_bodyid[g2])) or ""
+        r1 = b1.startswith(("robot0_", "gripper0_"))
+        r2 = b2.startswith(("robot0_", "gripper0_"))
+        if r1 == r2:
+            continue
+        rows.append({
+            "robot_body": b1 if r1 else b2,
+            "robot_geom": n1 if r1 else n2,
+            "other_body": b2 if r1 else b1,
+            "other_geom": n2 if r1 else n1,
+            "dist_m": round(float(contact.dist), 6),
+        })
+    return rows
+
+
+#: Bodies a grasp is allowed to touch: the bowl it closes on and the payload in it.
+_GRASP_TOUCH_OK = ("akita_black_bowl_1", "cream_cheese_1")
+
+#: Whole-arm poses a rim candidate must survive before it is offered: the pose
+#: it is chosen at, the hover it is approached from, and the upright lift the
+#: loaded carry will need.  The lift is expressed as a height above the grasp
+#: target, so it does not depend on which init is running.
+ARM_CHECK_HOVER_UP_M = 0.030
+ARM_CHECK_LIFT_UP_M = 0.075
+
+
+def _arm_path_clear(shadow, target, rot, seed, *, base_z: float,
+                    plan_tcp_z: float | None = None) -> dict:
+    """The whole arm at the approach hover and at the carry's upright lift.
+
+    A rim can be perfect for the pads and still demand a wrist position inside
+    the cabinet's top board.  r196 init1 and init2 both stopped that way: the
+    pads were fine, the wrist was not.  Both poses are checked with the same
+    question as every other feasibility test here - does MuJoCo report a
+    penetration - and a fixture that the arm cannot be at refuses the candidate.
+    Nothing is relaxed: a refused candidate is simply not offered.
+    """
+    from .motion import solve_ik
+    out = {"poses": {}, "ok": False, "reason": "no_pose"}
+    # the runtime hover is max(plan-time TCP z, target + 30 mm); the plan-time
+    # TCP is where the arm already is when the plan is made
+    hover_h = max(float(base_z) + ARM_CHECK_HOVER_UP_M, float(target[2]),
+                  float(plan_tcp_z) if plan_tcp_z is not None else -1e9)
+    levels = {"hover": hover_h,
+              "lift": float(target[2]) + ARM_CHECK_LIFT_UP_M}
+    blocked = []
+    for label, z in levels.items():
+        pose = np.asarray(target, dtype=np.float64).copy()
+        pose[2] = float(z)
+        ik = solve_ik(shadow, pose, rot, seed, max_iter=80, pos_tol=0.002, rot_tol=0.05)
+        row = {"tcp_z": round(float(z), 6), "ik_ok": bool(ik.get("ok")),
+               "pos_error_m": ik.get("pos_error_m"), "fixture_contacts": []}
+        if not ik.get("ok"):
+            row["reason"] = "ik_failed"
+            blocked.append(label)
+            out["poses"][label] = row
+            continue
+        shadow.set_arm(ik["q"])
+        _set_shadow_half_gap(shadow, PLANNED_PAD_HALF_GAP_M)
+        shadow.forward()
+        bad = [c for c in _arm_contacts(shadow)
+               if not str(c.get("other_body", "")).startswith(_GRASP_TOUCH_OK)]
+        row["fixture_contacts"] = bad[:4]
+        row["q"] = [round(float(v), 4) for v in np.asarray(ik["q"]).reshape(-1)]
+        if bad:
+            row["reason"] = "fixture_contact"
+            blocked.append(label)
+        out["poses"][label] = row
+    out["blocked"] = blocked
+    out["ok"] = not blocked
+    out["reason"] = None if out["ok"] else "arm_path_blocked:" + "+".join(blocked)
+    return out
+
+
 def _open_pose(shadow, row, bowl_pos, z_up: float, seed, prefer_rot=None,
-               yaw_rad: float = 0.0) -> dict | None:
+               yaw_rad: float = 0.0, plan_tcp_z: float | None = None) -> dict | None:
     """Place the narrowed hand on the shadow model. Does not touch live qpos."""
     from .motion import solve_ik
     framed = _jaw_frame(row, bowl_pos, prefer_rot=prefer_rot, yaw_rad=yaw_rad)
@@ -912,13 +1004,24 @@ def _open_pose(shadow, row, bowl_pos, z_up: float, seed, prefer_rot=None,
     shadow.forward()
     envelope = _envelope_clear(shadow, row["name"])
     sweep = _shadow_sweep(shadow, row)
+    # Whole arm at the hover it will be approached from and at the lift the carry
+    # will need.  The hand-only envelope above cannot see a wrist in the cabinet.
+    arm_path = _arm_path_clear(shadow, target, rot, seed,
+                               base_z=float(base_z) + float(z_up),
+                               plan_tcp_z=plan_tcp_z)
+    # restore the shadow to this trial's own pose: the checks above moved it
+    shadow.set_arm(ik["q"])
+    _set_shadow_half_gap(shadow, PLANNED_PAD_HALF_GAP_M)
+    shadow.forward()
     # Where would the pads stop if the jaw closed from here?  This is a property
     # of the pose, measured on the shadow, not a threshold on the approach.
     pinch = predict_pinch(shadow)
     ik_ok = bool(ik.get("ok"))
     return {
-        "ok": bool(ik_ok and envelope["accepts_full_band"] and sweep["ok"]),
+        "ok": bool(ik_ok and envelope["accepts_full_band"] and sweep["ok"]
+                   and arm_path["ok"]),
         "ik_ok": ik_ok,
+        "arm_path": arm_path,
         "q": [float(v) for v in np.asarray(ik["q"]).reshape(-1)],
         "pinch": pinch,
         "pinch_ok": bool(pinch.get("ok")),
@@ -940,11 +1043,11 @@ def _open_pose(shadow, row, bowl_pos, z_up: float, seed, prefer_rot=None,
 
 def _clear_row(shadow, row, bowl_pos, seed, prefer_rot=None,
                allow_lift: bool = True, z_up: float | None = None,
-               yaw_rad: float = 0.0) -> dict | None:
+               yaw_rad: float = 0.0, plan_tcp_z: float | None = None) -> dict | None:
     """One height (nominal by default), then one cheese-only lift."""
     height = LOADED_Z_UP_M if z_up is None else float(z_up)
     trial = _open_pose(shadow, row, bowl_pos, height, seed, prefer_rot=prefer_rot,
-                       yaw_rad=yaw_rad)
+                       yaw_rad=yaw_rad, plan_tcp_z=plan_tcp_z)
     if trial is None or trial["ok"] or not allow_lift:
         return trial
     deficit = float(trial.get("cheese_deficit_m") or 0.0)
@@ -955,7 +1058,7 @@ def _clear_row(shadow, row, bowl_pos, seed, prefer_rot=None,
     if cheese_only and 0.0 < deficit <= CHEESE_LIFT_MAX_M:
         lifted = _open_pose(
             shadow, row, bowl_pos, height + deficit + CHEESE_LIFT_MARGIN_M, seed,
-            prefer_rot=prefer_rot, yaw_rad=yaw_rad)
+            prefer_rot=prefer_rot, yaw_rad=yaw_rad, plan_tcp_z=plan_tcp_z)
         if lifted is not None:
             lifted["nominal_z_up_m"] = height
             lifted["cheese_penetration_m"] = round(deficit, 5)
@@ -973,8 +1076,13 @@ def _clearance_target(env, row, bowl_pos, prefer_rot=None,
         return None
     shadow = ShadowModel(env.sim.model)
     shadow.sync(env.sim.data)
+    try:
+        live_tcp_z = float(env.tcp_pose()[0][2])
+    except Exception:  # noqa: BLE001 - the check still runs without it
+        live_tcp_z = None
     return _clear_row(shadow, row, bowl_pos, shadow.get_arm(), prefer_rot=prefer_rot,
-                      allow_lift=allow_lift, z_up=z_up, yaw_rad=yaw_rad)
+                      allow_lift=allow_lift, z_up=z_up, yaw_rad=yaw_rad,
+                      plan_tcp_z=live_tcp_z)
 
 
 def _candidate_record(row, trial) -> dict:
@@ -993,6 +1101,7 @@ def _candidate_record(row, trial) -> dict:
         min_dist = trial.get("min_dist_m")
         pos_error = trial.get("pos_error_m")
         ok = bool(trial.get("ok"))
+        arm_path = trial.get("arm_path") or {}
         if ok:
             reason = None
         elif not ik_ok:
@@ -1001,6 +1110,8 @@ def _candidate_record(row, trial) -> dict:
             reason = "penetration"
         elif not (sweep or {}).get("ok"):
             reason = "pad_sweep_miss"
+        elif arm_path and not arm_path.get("ok"):
+            reason = str(arm_path.get("reason") or "arm_path_blocked")
         else:
             reason = "not_clear"
     return {
@@ -1014,6 +1125,7 @@ def _candidate_record(row, trial) -> dict:
         "z_up_m": None if trial is None else trial.get("z_up_m"),
         "lift_m": None if trial is None else trial.get("lift_m"),
         "sweep": sweep,
+        "arm_path": None if trial is None else trial.get("arm_path"),
         "pos": _r(row["pos"]),
         "pinch": None if trial is None else trial.get("pinch"),
         "pinch_ok": None if trial is None else trial.get("pinch_ok"),

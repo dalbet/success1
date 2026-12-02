@@ -7,6 +7,7 @@ written except through ``env.step``.
 
 from __future__ import annotations
 
+import math
 from typing import Any, Callable
 
 import numpy as np
@@ -43,6 +44,63 @@ CARRY_LIMITS = {
     "note": ("candidate limits for this hybrid round only; they are not a "
              "verified loaded-transport envelope"),
 }
+
+#: Extra lift heights tried for the ``upright`` waypoint, in metres from the
+#: declared ``upright_lift_m``, in this order.  The upright pose is the one pose
+#: in the carry that is not on the path to the stove: it exists only to clear
+#: the table before translating.  On init1 it put the wrist inside the wooden
+#: cabinet's top board (MuJoCo contact dist -0.0064 m on the hand, -0.00056 m on
+#: link7) while the same pose on init0 is clear, because the bowl - and with it
+#: the whole wrist - sits at a different place.  The way to read that is "this
+#: lift is not feasible from this grasp", not "the grasp failed": the ladder
+#: tries slightly lower lifts and takes the first pose the *same* terminal
+#: contact policy and the *same* corridor check accept.  It never lifts higher
+#: than declared and never goes below ``upright_min_lift_m`` above the captured
+#: bowl, so the bowl is still carried clear of the table.
+CARRY_LIFT_FALLBACK_M = (0.0, -0.005, -0.010, -0.015, -0.020)
+CARRY_MIN_UPRIGHT_CLEARANCE_M = 0.015
+
+#: A round bowl can be carried at any heading.  The heading is a *goal* choice,
+#: not a threshold: the same clearance check and the same terminal contact
+#: policy judge every candidate, and the declared heading (0 deg) is tried
+#: first so an unchanged scene keeps the recorded behaviour.
+CARRY_YAW_VARIANTS_DEG = (0.0, 90.0, 180.0, 270.0)
+#: Planning is CPU-only, but the stage still has a wall clock.  The first
+#: candidate gets the declared planner budget; the alternatives get this much,
+#: and only reach it when the straight line is refused (the joint-space search
+#: is the slow fallback).
+CARRY_VARIANT_TIME_LIMIT_S = 2.5
+
+
+def _yaw_variant(rot, deg: float) -> np.ndarray:
+    """Rotate a pose about the world z axis, keeping the object level."""
+    a = math.radians(float(deg))
+    c, s = math.cos(a), math.sin(a)
+    rz = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    return rz @ np.asarray(rot, dtype=np.float64).reshape(3, 3)
+
+
+def _variant_time(cfg: dict, extra: float, yaw_deg: float) -> float:
+    """The declared planner budget for the first candidate, less for the rest."""
+    if abs(float(extra)) < 1e-9 and abs(float(yaw_deg)) < 1e-9:
+        return float(cfg["planner_time_limit_s"])
+    return min(float(cfg["planner_time_limit_s"]), float(CARRY_VARIANT_TIME_LIMIT_S))
+
+
+def _segment_row(planned: dict) -> dict:
+    """One planning attempt, small enough to keep in the stage record."""
+    row = {"segment": planned.get("segment"), "ok": bool(planned.get("ok")),
+           "reason": planned.get("reason"), "planner": planned.get("planner"),
+           "ik_seeds_tried": planned.get("ik_seeds_tried")}
+    search = planned.get("search") or {}
+    if search.get("reason"):
+        row["search_reason"] = search.get("reason")
+    start = (search.get("collision") or planned.get("path_check") or {})
+    if isinstance(start, dict) and start.get("start_clearance_m") is not None:
+        row["start_clearance_m"] = start.get("start_clearance_m")
+    if isinstance(start, dict) and start.get("start_clearance_waived"):
+        row["start_clearance_waived"] = start.get("start_clearance_waived")
+    return row
 
 
 def _quat_to_mat(quat) -> np.ndarray:
@@ -349,6 +407,48 @@ def release_allowed(env) -> dict:
     return {"allowed": bool(support["passed"]), "support": support}
 
 
+def _segment_seeds(q_seed) -> list[np.ndarray]:
+    """IK seeds for one carry segment: the live arm, then its reconfigurations.
+
+    A carry segment is judged by the same terminal contact policy and the same
+    corridor check as before; the seeds only decide which local IK branch is
+    offered to that judgement.  Passing one seed (the previous behaviour) makes a
+    refused branch look like a refused waypoint, and that is exactly what
+    ``C_6to1to7_r196_init1b`` recorded: every seed it tried converged to the same
+    family, and that family puts ``robot0_link7`` inside the wooden cabinet's top
+    board (10.4 mm) while a different wrist roll of the same target is clear by
+    centimetres (measured offline, ``offline/carry_plan_init1_r196.json``).
+    The order is frozen: the live arm first, then the wrist quarter/half turns,
+    then the elbow-mirrored variants of those.
+    """
+    base = np.asarray(q_seed, dtype=np.float64).reshape(7).copy()
+    flip = np.pi if base[6] < 0 else -np.pi
+    seeds = [base]
+    for roll in (flip, np.pi / 2.0, -np.pi / 2.0):
+        wrist = base.copy()
+        wrist[6] = base[6] + roll
+        seeds.append(wrist)
+    elbow = base.copy()
+    elbow[3] = -base[3] - np.pi
+    seeds.append(elbow)
+    for roll in (flip, np.pi / 2.0, -np.pi / 2.0):
+        wrist = elbow.copy()
+        wrist[6] = base[6] + roll
+        seeds.append(wrist)
+    # clip to the declared joint box and drop duplicates, so the row that is
+    # tried is the row that is recorded
+    low, high = -2.8973, 2.8973
+    rows, seen = [], set()
+    for seed in seeds:
+        clipped = np.clip(seed, low, high)
+        key = tuple(np.round(clipped, 6))
+        if key in seen:
+            continue
+        seen.add(key)
+        rows.append(clipped)
+    return rows
+
+
 def execute_loaded_carry(env, *, reaching, prior_atom: dict | None,
                          limits: dict | None = None,
                          log: Callable[[dict], None] | None = None,
@@ -412,32 +512,117 @@ def execute_loaded_carry(env, *, reaching, prior_atom: dict | None,
     _, bowl_rot_now = env.shadow().body_pose("akita_black_bowl_1_main")
     up_rot = leveled_bowl_rotation(bowl_rot_now)
     out["place_geometry"]["yaw_preserved"] = True
-    waypoints = [
-        ("upright", *tcp_for_bowl_pose(payload, upright_pos, up_rot)),
-        ("hover", *tcp_for_bowl_pose(payload, place_pos, up_rot)),
-        ("descend", *tcp_for_bowl_pose(payload, down_pos, up_rot)),
-    ]
     collision = _carry_collision(env, payload, clearance=float(cfg["corridor_clearance_m"]))
     policy = contact_policy("bowl_to_stove")
     shadow = env.shadow()
     q_now = shadow.get_arm()
-    paths = []
-    seed = q_now
-    for label, tcp_pos, tcp_rot in waypoints:
+
+    def plan_segment(label, tcp_pos, tcp_rot, seed, *, time_limit_s=None, waiver=False):
         planned = motion_mod.plan_to_pose(
-            collision, tcp_pos, tcp_rot, seeds=[seed],
+            collision, tcp_pos, tcp_rot, seeds=_segment_seeds(seed),
             rng=np.random.default_rng(0),
-            time_limit_s=float(cfg["planner_time_limit_s"]),
+            time_limit_s=float(time_limit_s or cfg["planner_time_limit_s"]),
             max_nodes=int(cfg["planner_max_nodes"]),
             terminal_policy=policy,
-            terminal_zone_m=float(cfg["terminal_zone_m"]))
+            terminal_zone_m=float(cfg["terminal_zone_m"]),
+            start_clearance_waiver=bool(waiver))
         planned["segment"] = label
-        if not planned.get("ok"):
-            out["reason"] = f"plan_failed:{label}:{planned.get('reason')}"
-            out["failed_plan"] = {k: v for k, v in planned.items() if k != "path"}
+        planned["ik_seeds_tried"] = [row.get("seed") for row in (planned.get("ik") or [])]
+        return planned
+
+    # The bowl is round, so a carry may hold it at any heading.  The heading the
+    # learning stage happens to leave behind decides which way the wrist has to
+    # turn to bring the bowl level again, and that decides whether the wrist can
+    # pass the fixed scenery at all.  Trying the declared heading first and the
+    # three quarter turns after it is a *goal* choice for this geometric
+    # skill, not a threshold change: every candidate is judged by the same
+    # clearance and the same terminal policy, and the one used is recorded.
+    lift_floor = float(bowl_now[2]) + float(CARRY_MIN_UPRIGHT_CLEARANCE_M) - float(upright_pos[2])
+    carry_attempts: list[dict] = []
+    chosen = None
+    for extra in CARRY_LIFT_FALLBACK_M:
+        if extra < lift_floor:
+            carry_attempts.append({"lift_extra_m": round(float(extra), 6),
+                                   "skipped": "below_min_clearance"})
+            continue
+        up_pos_i = np.asarray(upright_pos, dtype=np.float64).copy()
+        up_pos_i[2] += float(extra)
+        for yaw_deg in CARRY_YAW_VARIANTS_DEG:
+            rot_i = _yaw_variant(up_rot, yaw_deg)
+            row = {"lift_extra_m": round(float(extra), 6), "yaw_deg": float(yaw_deg),
+                   "bowl_z": round(float(up_pos_i[2]), 6), "ok": False, "segments": []}
+            carry_attempts.append(row)
+            tcp_up, _ = tcp_for_bowl_pose(payload, up_pos_i, rot_i)
+            first = plan_segment("upright", tcp_up, rot_i, q_now,
+                                 time_limit_s=_variant_time(cfg, extra, yaw_deg),
+                                 waiver=True)
+            row["segments"].append(_segment_row(first))
+            if not first.get("ok"):
+                row["reason"] = first.get("reason")
+                row["failed_plan"] = {k: v for k, v in first.items() if k != "path"}
+                continue
+            segs = [first]
+            seed = np.asarray(first["path"][-1], dtype=np.float64)
+            failed = None
+            for label, pos_i in (("hover", place_pos), ("descend", down_pos)):
+                tcp_i, _ = tcp_for_bowl_pose(payload, pos_i, rot_i)
+                planned = plan_segment(label, tcp_i, rot_i, seed,
+                                       time_limit_s=_variant_time(cfg, extra, yaw_deg))
+                row["segments"].append(_segment_row(planned))
+                if not planned.get("ok"):
+                    failed = (label, planned)
+                    break
+                segs.append(planned)
+                seed = np.asarray(planned["path"][-1], dtype=np.float64)
+            if failed is not None:
+                row["reason"] = f"plan_failed:{failed[0]}:{failed[1].get('reason')}"
+                row["failed_plan"] = {k: v for k, v in failed[1].items() if k != "path"}
+                continue
+            row["ok"] = True
+            chosen = {"yaw_deg": float(yaw_deg), "lift_extra_m": float(extra),
+                      "paths": segs, "rot": rot_i, "bowl_z": float(up_pos_i[2])}
+            break
+        if chosen is not None:
+            break
+    out["carry_attempts"] = carry_attempts
+    out["carry_variant_order"] = {"lift_extra_m": list(CARRY_LIFT_FALLBACK_M),
+                                  "yaw_deg": list(CARRY_YAW_VARIANTS_DEG),
+                                  "why": "declared heading first, then quarter turns; "
+                                         "the first plan that is clear and reachable wins"}
+    if chosen is None:
+        # A lift the whole arm cannot make is not the only way to the stove: the
+        # grasp already raised the bowl clear of the table, so try the transfer
+        # straight to above the stove, judged by the same clearance and the same
+        # terminal policy.  Recorded either way.
+        direct_rows = []
+        for yaw_deg in CARRY_YAW_VARIANTS_DEG:
+            rot_i = _yaw_variant(up_rot, yaw_deg)
+            tcp_i, _ = tcp_for_bowl_pose(payload, place_pos, rot_i)
+            direct = plan_segment("hover", tcp_i, rot_i, q_now,
+                                  time_limit_s=_variant_time(cfg, 0.0, yaw_deg),
+                                  waiver=True)
+            direct_rows.append({"yaw_deg": float(yaw_deg), **_segment_row(direct)})
+            if direct.get("ok"):
+                chosen = {"yaw_deg": float(yaw_deg), "lift_extra_m": 0.0,
+                          "paths": [direct], "rot": rot_i, "bowl_z": float(bowl_now[2]),
+                          "direct_transfer": True}
+                break
+        out["direct_transfer_attempts"] = direct_rows
+        if chosen is None:
+            last = next((r for r in reversed(carry_attempts) if r.get("reason")), {})
+            out["reason"] = f"plan_failed:carry:{last.get('reason')}"
+            out["failed_plan"] = last.get("failed_plan") or {}
+            out["failed_plan"].update({"segment": "upright", "attempts": carry_attempts[-6:],
+                                       "yaw_deg": last.get("yaw_deg")})
             return out
-        paths.append(planned)
-        seed = np.asarray(planned["path"][-1], dtype=np.float64)
+        out["transport_yaw_deg"] = chosen["yaw_deg"]
+        out["upright_lift_extra_m"] = None
+        out["upright_lift_skipped"] = "direct_transfer"
+    else:
+        out["transport_yaw_deg"] = chosen["yaw_deg"]
+        out["upright_lift_extra_m"] = round(float(chosen["lift_extra_m"]), 6)
+        out["upright_lift_skipped"] = None
+    paths = chosen["paths"]
     out["segments"] = [p.get("planner") for p in paths]
     if not np.allclose(np.asarray(env.data.qpos, dtype=np.float64), live_qpos_before):
         out["reason"] = "planning_wrote_live_qpos"

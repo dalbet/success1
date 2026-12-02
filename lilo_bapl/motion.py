@@ -438,6 +438,28 @@ class CollisionModel:
                 "insertion_exclusions": self.insertion_exclusions,
                 "declared_contacts": allowed[:12]}
 
+    def check_start(self, q, *, policy: dict | None = None) -> dict:
+        """Judge the *start node* of a planning segment: contact-free only.
+
+        The start of a segment is not a pose the planner chose: it is the pose
+        the previous controller actually achieved.  Its corridor margin is
+        therefore *measured and recorded*, not enforced as a pass/fail gate --
+        refusing it cannot make the arm any farther from the fixture, it only
+        makes the segment impossible and hides how close the arm really is.
+        Everything that is a contact is still refused here, and every later
+        node of the path is still judged against the declared clearance.
+        """
+        reading = self.check(q, policy=policy)
+        contacts = [v for v in reading["violations"] if v.get("kind") != "clearance"]
+        waived = [v for v in reading["violations"] if v.get("kind") == "clearance"]
+        out = dict(reading)
+        out.update({"ok": not contacts,
+                    "start_clearance_m": reading["min_clearance_m"],
+                    "start_clearance_enforced": False,
+                    "start_contacts": contacts[:6],
+                    "start_clearance_waived": waived[:3]})
+        return out
+
     def _tcp_of(self, q) -> np.ndarray:
         shadow = self.shadow
         shadow.set_arm(q)
@@ -446,7 +468,8 @@ class CollisionModel:
         return np.asarray(pos, dtype=np.float64).reshape(3)
 
     def check_path(self, path, *, policy: dict | None = None,
-                   zone_m: float | None = None) -> dict:
+                   zone_m: float | None = None,
+                   start_waived: bool = False) -> dict:
         """Check a densified joint path; returns the first bad index.
 
         With ``policy`` and ``zone_m`` the points whose TCP is within ``zone_m``
@@ -470,16 +493,20 @@ class CollisionModel:
                                <= float(zone_m))
                 zone_points += int(in_zone)
             reading = self.check(q, policy=policy if in_zone else None)
+            if start_waived and index == 0:
+                reading = self.check_start(q, policy=policy if in_zone else None)
             if reading["min_clearance_m"] is not None:
                 worst = min(worst, reading["min_clearance_m"])
             if not reading["ok"]:
                 return {"ok": False, "first_bad_index": index, "n_points": n,
                         "in_terminal_zone": bool(in_zone),
+                        "start_waived": bool(start_waived and index == 0),
                         "violations": reading["violations"],
                         "min_clearance_m": round(worst, 6)}
         return {"ok": True, "first_bad_index": None, "n_points": n,
                 "terminal_zone_points": zone_points,
                 "terminal_zone_m": zone_m,
+                "start_waived": bool(start_waived),
                 "declared_contacts": list(self.allowed_contacts)[:12],
                 "min_clearance_m": (None if worst is math.inf else round(worst, 6))}
 
@@ -578,7 +605,8 @@ def _steer(src, dst, step: float):
 def rrt_connect(collision: CollisionModel, q_start, q_goal, *, step: float = 0.20,
                 max_nodes: int = 2600, time_limit_s: float = 12.0,
                 rng: np.random.Generator | None = None,
-                goal_policy: dict | None = None) -> dict:
+                goal_policy: dict | None = None,
+                start_waived: bool = False) -> dict:
     """Bidirectional RRT-Connect in joint space with a real collision checker.
 
     ``goal_policy`` judges the *goal* node with the stage's declared contact
@@ -591,9 +619,11 @@ def rrt_connect(collision: CollisionModel, q_start, q_goal, *, step: float = 0.2
     started = time.perf_counter()
     q_start = np.clip(np.asarray(q_start, dtype=np.float64), low, high)
     q_goal = np.clip(np.asarray(q_goal, dtype=np.float64), low, high)
-    if not collision.check(q_start)["ok"]:
+    start_reading = (collision.check_start(q_start) if start_waived
+                     else collision.check(q_start))
+    if not start_reading["ok"]:
         return {"ok": False, "reason": "start_in_collision",
-                "collision": collision.check(q_start), "nodes": 0}
+                "collision": start_reading, "nodes": 0}
     goal_reading = collision.check(q_goal, policy=goal_policy)
     if not goal_reading["ok"]:
         return {"ok": False, "reason": "goal_in_collision", "nodes": 0,
@@ -664,7 +694,8 @@ def plan_cartesian_line(collision: CollisionModel, target_pos, target_rot, seed,
                         resolution_m: float = 0.008, pos_tol: float = 1.5e-3,
                         rot_tol: float = 0.02,
                         terminal_policy: dict | None = None,
-                        terminal_zone_m: float | None = None) -> dict:
+                        terminal_zone_m: float | None = None,
+                        start_waived: bool = False) -> dict:
     """A straight TCP line, tracked by warm-started IK and checked point by point.
 
     This is the LiLo default's shape (``motion_planner_method="cartesian_linear"``)
@@ -704,7 +735,7 @@ def plan_cartesian_line(collision: CollisionModel, target_pos, target_rot, seed,
                     "samples": samples, "collision": check, "ik_rows": rows[-3:]}
         path.append(q.copy())
     verified = collision.check_path(path, policy=terminal_policy,
-                                    zone_m=terminal_zone_m)
+                                    zone_m=terminal_zone_m, start_waived=start_waived)
     return {"ok": bool(verified["ok"]), "planner": "cartesian_checked", "path": path,
             "path_check": verified, "samples": samples,
             "line_length_m": distance, "max_ik_error_m": max(r["pos_error_m"] for r in rows)}
@@ -960,7 +991,8 @@ def plan_to_pose(collision: CollisionModel, target_pos, target_rot, *, seeds=Non
                  reference_path=None,
                  goal_pos_tol_m: float = 0.01,
                  goal_rot_tol_rad: float = 0.1,
-                 min_free_clearance_m: float | None = None) -> dict:
+                 min_free_clearance_m: float | None = None,
+                 start_clearance_waiver: bool = False) -> dict:
     """IK, then a checked Cartesian line, then joint-space RRT as the fallback.
 
     The *terminal* pose is judged by ``terminal_policy`` (the stage's declared
@@ -1092,7 +1124,8 @@ def plan_to_pose(collision: CollisionModel, target_pos, target_rot, *, seeds=Non
 
     line = plan_cartesian_line(collision, target_pos, target_rot, q_now,
                                terminal_policy=terminal_policy,
-                               terminal_zone_m=terminal_zone_m)
+                               terminal_zone_m=terminal_zone_m,
+                               start_waived=start_clearance_waiver)
     if line.get("ok"):
         line.update({"ik": ik_rows, "chosen_ik": chosen, "nodes": 0,
                      "reference_rejected": reference_rejected,
@@ -1102,7 +1135,8 @@ def plan_to_pose(collision: CollisionModel, target_pos, target_rot, *, seeds=Non
 
     direct = densify(q_now, q_goal)
     direct_check = collision.check_path(direct, policy=terminal_policy,
-                                        zone_m=terminal_zone_m)
+                                        zone_m=terminal_zone_m,
+                                        start_waived=start_clearance_waiver)
     if direct_check["ok"]:
         return {"ok": True, "planner": "direct_checked", "path": direct,
                 "ik": ik_rows, "chosen_ik": chosen, "path_check": direct_check,
@@ -1112,7 +1146,8 @@ def plan_to_pose(collision: CollisionModel, target_pos, target_rot, *, seeds=Non
                 "target": {"pos": [float(v) for v in target_pos],
                            "rot": [float(v) for v in np.asarray(target_rot).reshape(-1)]}}
     search = rrt_connect(collision, q_now, q_goal, rng=rng, time_limit_s=time_limit_s,
-                         max_nodes=max_nodes, goal_policy=terminal_policy)
+                         max_nodes=max_nodes, goal_policy=terminal_policy,
+                         start_waived=start_clearance_waiver)
     if not search.get("ok"):
         return {"ok": False, "reason": f"planning_failed:{search.get('reason')}",
                 "reference_path_check": reference_check,
@@ -1129,7 +1164,8 @@ def plan_to_pose(collision: CollisionModel, target_pos, target_rot, *, seeds=Non
         piece = densify(a, b)
         dense.extend(piece if not dense else piece[1:])
     final_check = collision.check_path(dense, policy=terminal_policy,
-                                       zone_m=terminal_zone_m)
+                                       zone_m=terminal_zone_m,
+                                       start_waived=start_clearance_waiver)
     if not final_check["ok"]:
         return {"ok": False, "reason": "densified_path_in_collision", "ik": ik_rows,
                 "reference_path_check": reference_check,
@@ -1315,6 +1351,8 @@ def servo_toward(env, target_pos, target_rot, *, gripper: float, max_steps: int 
         # the stored-goal behaviour every earlier plan was recorded under.
         ref = to_base(pos) if (_GOAL_REFERENCE_MODE == "achieved"
                                and _goal_reference_is_achieved(part)) else goal_pos
+        goal_before = [float(v) for v in goal_pos]
+        ref_used = "achieved" if ref is not goal_pos else "stored"
         raw = np.zeros(7, dtype=np.float64)
         raw[:3] = (to_base(desired_pos) - ref) / max(float(out_max[0]), 1e-6)
         raw[3:6] = (_rotvec_from_matrix(desired_rot @ goal_rot.T)
@@ -1334,7 +1372,18 @@ def servo_toward(env, target_pos, target_rot, *, gripper: float, max_steps: int 
         row = {"i": steps - 1, "action": actions[-1], "tcp": tcp_trace[-1],
                "pos_error_m": round(residual, 6),
                "sim_action_count": step.get("sim_action_count"),
-               "controller_owner": "geometric_skill"}
+               "controller_owner": "geometric_skill",
+               # the bridge, recorded so "commanded but did not move" can be
+               # read off the run instead of inferred: the goal the controller
+               # held before this step, the reference the command was formed
+               # from, the command itself and where the TCP actually ended.
+               "goal_reference": ref_used,
+               "goal_before": [round(v, 6) for v in goal_before],
+               "ref_pos": [round(float(v), 6) for v in np.asarray(ref).reshape(3)],
+               "eef_before": [round(float(v), 6) for v in pos],
+               "eef_after": tcp_trace[-1],
+               "step_delta_m": round(float(np.linalg.norm(
+                   np.asarray(tcp_trace[-1]) - np.asarray(pos))), 6)}
         if log is not None:
             log(row)
         if abort_fn is not None:

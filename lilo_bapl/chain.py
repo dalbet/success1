@@ -375,6 +375,10 @@ def account_physical_steps(counts: dict, *, reset_settle: int,
 HANDOFF_CLEAR_CHECKS = 3
 HANDOFF_MAX_EXTRA_CHECKS = 6
 
+#: The only keys a plan may put under ``controller``.  Anything else raises, so a
+#: misspelt field cannot look like a declared-and-honoured setting.
+CONTROLLER_KEYS = frozenset({"goal_reference", "note"})
+
 
 class Chain:
     def __init__(self, *, env, policy, plan: dict, journal, profile: str,
@@ -400,9 +404,17 @@ class Chain:
         self.profile = profile
         self.simulated = bool(simulated)
         # declared controller convention; "stored" is what every plan before
-        # r195 was recorded under, so an unset plan cannot change old behaviour
+        # r195 was recorded under, so an unset plan cannot change old behaviour.
+        # An unrecognised key is refused: a plan that silently carries a typo
+        # would be read as "declared and honoured" while nothing changed.
+        controller_cfg = dict(self.plan.get("controller") or {})
+        unknown = sorted(set(controller_cfg) - CONTROLLER_KEYS)
+        if unknown:
+            raise ValueError(
+                f"plan.controller has unknown keys {unknown}; "
+                f"allowed: {sorted(CONTROLLER_KEYS)}")
         self.goal_reference = motion_mod.set_goal_reference(
-            str((self.plan.get("controller") or {}).get("goal_reference") or "stored"))
+            str(controller_cfg.get("goal_reference") or "stored"))
         self.ledger = ledger if ledger is not None else budget_mod.load()
         self.ledger_write = bool(ledger_write) and not self.simulated
         self.ledger_path = ledger_path
@@ -1290,10 +1302,12 @@ class Chain:
                 out["planner_carry"]["failed_plan"] = {
                     "reason": failed.get("reason"),
                     "segment": failed.get("segment"),
+                    "target": failed.get("target"),
+                    "search": failed.get("search"),
                     "ik": [
                         {key: row.get(key) for key in (
                             "seed", "ok", "pos_error_m", "rot_error_rad",
-                            "terminal_ok", "terminal_violations")}
+                            "terminal_ok", "terminal_violations", "terminal_contacts", "q")}
                         for row in (failed.get("ik") or [])[:4]
                     ],
                 }
