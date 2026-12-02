@@ -72,7 +72,7 @@ CARRY_YAW_VARIANTS_DEG = (0.0, 90.0, 180.0, 270.0)
 #: is the slow fallback).
 CARRY_VARIANT_TIME_LIMIT_S = 2.5
 #: deterministic random IK seeds per candidate (see _segment_seeds)
-CARRY_RANDOM_SEEDS = 24
+CARRY_RANDOM_SEEDS = 64
 
 
 def _yaw_variant(rot, deg: float) -> np.ndarray:
@@ -546,6 +546,13 @@ def execute_loaded_carry(env, *, reaching, prior_atom: dict | None,
 
     def plan_segment(label, tcp_pos, tcp_rot, seed, *, time_limit_s=None, waiver=False,
                      n_random=None):
+        # plan_to_pose starts from shadow.get_arm(), and it leaves the shadow at
+        # whatever IK solution it last checked.  Without this restore every
+        # attempt after the first planned from a leftover solution instead of
+        # from the live arm: r196/init1d's later attempts reported
+        # start_in_collision and IK pushed onto the joint limits because of it.
+        shadow.set_arm(q_now)
+        shadow.forward()
         planned = motion_mod.plan_to_pose(
             collision, tcp_pos, tcp_rot,
             seeds=_segment_seeds(seed, joint_low=joint_low, joint_high=joint_high,
@@ -560,6 +567,8 @@ def execute_loaded_carry(env, *, reaching, prior_atom: dict | None,
             start_clearance_waiver=bool(waiver))
         planned["segment"] = label
         planned["ik_seeds_tried"] = [row.get("seed") for row in (planned.get("ik") or [])]
+        shadow.set_arm(q_now)
+        shadow.forward()
         return planned
 
     # The bowl is round, so a carry may hold it at any heading.  The heading the
