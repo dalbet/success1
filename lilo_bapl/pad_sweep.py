@@ -107,6 +107,33 @@ CHEESE_LIFT_MAX_M = 0.008
 # difference.  One extra settle pass removes it; the band stays the arrival test
 # and the settle can only tighten, never widen, what counts as arrived.
 DESCEND_SETTLE_M = 0.001
+# The frozen success (C_6to1to7_r186_frozen_repro_init0) descends with **no**
+# finger-bowl contact at all: its first official pair appears in the close
+# phase.  So contact during an open-pad descent is not "arriving on the wall",
+# it is the pad brushing a rim plate while the jaws are still open.  On
+# r193/init1 that brush reached only 0.05-0.16 mm deep but the light bowl had
+# already tipped 3.92 deg by the time the 3 mm push guard fired, i.e. the guard
+# was watching the consequence.  Two things change here, and neither moves a
+# success threshold:
+#
+# * the entry is split -- one coarse goal 6 mm above the frozen target, then
+#   <= 1 mm goals, so a contact is met with at most one micro step of travel;
+# * the first finger-bowl contact stops the descent on the step it appears
+#   (``descend_finger_bowl_contact``), and the close is refused.
+DESCEND_COARSE_GAP_M = 0.006
+DESCEND_MICRO_STEP_M = 0.001
+DESCEND_MICRO_STEPS = 8
+DESCEND_MICRO_TOL_M = 0.0005
+# r193/init1 steps 34-39 measured the *lateral* brush that tipped the bowl: the
+# pad's inner face pressed into g30/g31 by 0.05-0.16 mm, and every contact point
+# stayed 1-4 mm BELOW the plate top (0.9495 -> 0.9468 against a 0.950531 top),
+# i.e. the pad slid down the plate's side instead of landing on its face.  The
+# nominal 14 mm half-gap is what the cheese entry needs; the mechanism's own
+# authorised band is 14 +/- 1 mm, so entering 0.4 mm wider than nominal stays
+# inside that band while clearing a measured 0.16 mm brush with margin.  The
+# pinch itself is unchanged: it is defined by contact while closing (13.2/6.6 mm
+# half-gap on that pose), not by where the descent starts.
+DESCEND_ENTRY_HALF_GAP_M = 0.0144
 
 
 def _r(values) -> list[float]:
@@ -337,6 +364,27 @@ def _robot_contacts(env) -> list[dict]:
             "contact_force_n": force,
         })
     return rows
+
+
+def _finger_bowl_contact(env) -> dict | None:
+    """First gripper-finger contact with the bowl, if any.
+
+    Used only while the pads are still open and descending: in the frozen
+    success that window is contact-free, so any hit is an anomaly about the
+    entry pose, not evidence of a grasp.
+    """
+    for row in _robot_contacts(env):
+        blob = f"{row.get('other_body')} {row.get('other_geom')}"
+        if row.get("official_finger_body") and "akita_black_bowl" in blob:
+            return {
+                "robot_body": row.get("robot_body"),
+                "robot_geom": row.get("robot_geom"),
+                "other_body": row.get("other_body"),
+                "other_geom": row.get("other_geom"),
+                "dist_m": row.get("dist_m"),
+                "pos": row.get("pos"),
+            }
+    return None
 
 
 def _project(points, origin, axis) -> tuple[float, float]:
@@ -1647,6 +1695,116 @@ def _tag_phase(env, phase: str) -> None:
         ctx["controller_owner"] = "geometric_skill"
 
 
+def _widen_aperture_for_entry(env, guard: dict) -> dict:
+    """Hold the top of the frozen 14 +/- 1 mm band while the open pads come down.
+
+    See ``DESCEND_ENTRY_HALF_GAP_M``: the measured interference was lateral and
+    only 0.16 mm deep, so 0.4 mm more half-gap clears it inside the band the
+    mechanism already authorises.  Nothing about the pinch changes: the pads
+    still close after the descent and meet the plates at the same half-gaps.
+    """
+    installed = install_absolute_pad_half_gap(env, DESCEND_ENTRY_HALF_GAP_M)
+    if installed.get("installed"):
+        guard["installed"] = installed
+    step = env.step(np.zeros(7))
+    half = (_pad_aperture(env) or {}).get("pad_half_gap_m")
+    return {
+        "target_half_gap_m": DESCEND_ENTRY_HALF_GAP_M,
+        "nominal_half_gap_m": PLANNED_PAD_HALF_GAP_M,
+        "band_m": APERTURE_BAND_M,
+        "installed": bool(installed.get("installed")),
+        "reason": installed.get("reason"),
+        "measured_half_gap_m": None if half is None else round(float(half), 6),
+        "inside_nominal_band": None if half is None else bool(in_nominal_band(float(half))),
+        "widening_per_side_m": round(DESCEND_ENTRY_HALF_GAP_M - PLANNED_PAD_HALF_GAP_M, 6),
+        "sim_action_count": step.get("sim_action_count"),
+        "controller_owner": "geometric_skill",
+    }
+
+
+def _descend_goals(z_now: float, z_target: float, *,
+                   coarse_gap_m: float = DESCEND_COARSE_GAP_M,
+                   micro_step_m: float = DESCEND_MICRO_STEP_M) -> list[float]:
+    """Z goals for the open-pad entry: one coarse gate, then <=1 mm steps.
+
+    Pure function so the offline test can check the shape without an env.
+    The last goal is always the frozen target itself.
+    """
+    z_target = float(z_target)
+    z_gate = z_target + float(coarse_gap_m)
+    goals: list[float] = []
+    if float(z_now) > z_gate + 1e-4:
+        goals.append(z_gate)
+    z = min(float(z_now), z_gate)
+    while z - float(micro_step_m) > z_target + 1e-6:
+        z -= float(micro_step_m)
+        goals.append(z)
+    goals.append(z_target)
+    return goals
+
+
+def _descend_to_target(env, target, rot, *, record, abort_if_drift, gripper_fn,
+                       descend_steps: int,
+                       contact_probe=None) -> dict:
+    """Two-segment open-pad descent that stops on the first finger-bowl contact.
+
+    ``abort_if_drift`` keeps its existing job (bowl pushed/rotated).  The new
+    stop is the contact itself, checked on the step it appears, so the pads
+    never get to push a rim plate through 3 mm of travel before anyone notices.
+    A contact stop is a refusal, never a grasp: the caller's ``arrived`` stays
+    False and the close is not attempted.
+    """
+    probe = contact_probe or _finger_bowl_contact
+    target = np.asarray(target, dtype=np.float64).reshape(3)
+    tcp0 = np.asarray(env.tcp_pose()[0], dtype=np.float64).reshape(3)
+    goals = _descend_goals(float(tcp0[2]), float(target[2]))
+    contact: dict = {}
+    segments: list[dict] = []
+    steps = 0
+    reason = None
+    for index, goal_z in enumerate(goals):
+        label = "descend" if index == 0 else "descend_micro"
+
+        def _abort(row, _label=label):
+            why = abort_if_drift(row)
+            if why:
+                return why
+            hit = probe(env)
+            if hit:
+                contact.update(hit)
+                contact.setdefault("phase", _label)
+                return "descend_finger_bowl_contact"
+            return None
+
+        goal = np.array([target[0], target[1], goal_z], dtype=np.float64)
+        seg = servo_toward(
+            env, goal, rot, gripper=0.0,
+            max_steps=int(descend_steps) if index == 0 else DESCEND_MICRO_STEPS,
+            pos_tol_m=DESCEND_MICRO_TOL_M,
+            rot_tol_rad=ALIGN_ROT_TOL_RAD,
+            stall_window=STALL_WINDOW, stall_eps_m=STALL_EPS_M,
+            log=record(label), abort_fn=_abort, gripper_fn=gripper_fn)
+        steps += int(seg.get("steps") or 0)
+        segments.append({"phase": label, "goal_z": round(float(goal_z), 6),
+                         "reason": seg.get("reason"), "steps": seg.get("steps")})
+        reason = seg.get("reason")
+        if reason != "reached":
+            break
+    final = np.asarray(env.tcp_pose()[0], dtype=np.float64).reshape(3)
+    return {
+        "ok": reason == "reached",
+        "reason": reason,
+        "steps": steps,
+        "segments": segments,
+        "contact": contact or None,
+        "final_tcp": _r(final),
+        "final_tcp_residual_m": round(float(np.linalg.norm(final - target)), 6),
+        "scheme": "coarse_then_micro",
+        "coarse_gap_m": DESCEND_COARSE_GAP_M,
+        "micro_step_m": DESCEND_MICRO_STEP_M,
+    }
+
+
 def execute_pinch(env, *, require_cheese: bool, rest_z: float,
                   on_phase: Callable[[str, dict], None] | None = None) -> dict:
     """Confirm the measured aperture, then align and descend only if that shape is clear."""
@@ -1769,7 +1927,7 @@ def execute_pinch(env, *, require_cheese: bool, rest_z: float,
                 goal_vel = _r((goal_w - prev_goal) / dt)
             contacts = _robot_contacts(env)
             axis = _axis_errors(env, frozen_target, frozen_rot_exec)
-            if phase_name == "descend" and not seen_contact["hit"] and contacts:
+            if phase_name.startswith("descend") and not seen_contact["hit"] and contacts:
                 seen_contact["hit"] = True
                 phase("first_contact", n_contacts=len(contacts))
             official_now = [c for c in contacts if c.get("official_finger_body")]
@@ -1910,7 +2068,8 @@ def execute_pinch(env, *, require_cheese: bool, rest_z: float,
                     "aperture_unreadable", "aperture_target_overwritten",
                     "bowl_translated_by_contact", "bowl_rotated_by_contact",
                     "bowl_rotated_without_measured_contact",
-                    "rim_reference_moved_bowl_static", "align_not_converged"}
+                    "rim_reference_moved_bowl_static", "align_not_converged",
+                    "descend_finger_bowl_contact"}
     # Alignment is a precondition, not a suggestion: a hand that arrives with the
     # wrong yaw sweeps the rim sideways on the way down.  Measure it and stop if
     # it did not converge, rather than descending into the bowl and calling the
@@ -1937,23 +2096,36 @@ def execute_pinch(env, *, require_cheese: bool, rest_z: float,
         descend = {"reason": "align_not_converged", "steps": 0, "ok": False}
     else:
         _tag_phase(env, "descend")
-        descend = servo_toward(
-            env, frozen_target, frozen_rot_exec, gripper=0.0, max_steps=DESCEND_STEPS,
-            pos_tol_m=TOL_VERTICAL_M, rot_tol_rad=ALIGN_ROT_TOL_RAD,
-            stall_window=STALL_WINDOW, stall_eps_m=STALL_EPS_M,
-            log=record("descend"), abort_fn=abort_if_drift, gripper_fn=gripper_fn)
+        widen = _widen_aperture_for_entry(env, guard)
+        descend = _descend_to_target(
+            env, frozen_target, frozen_rot_exec, record=record,
+            abort_if_drift=abort_if_drift, gripper_fn=gripper_fn,
+            descend_steps=DESCEND_STEPS)
+        descend["entry_aperture"] = widen
     settle = None
     if descend.get("reason") == "reached":
         lag = _axis_errors(env, target, frozen_rot_exec)["vertical_m"]
         if float(lag) > DESCEND_SETTLE_M:
             _tag_phase(env, "descend_depth")
             used = int(descend.get("steps") or 0)
+
+            def _settle_abort(row):
+                why = abort_if_drift(row)
+                if why:
+                    return why
+                hit = _finger_bowl_contact(env)
+                if hit:
+                    descend.setdefault("contact", None)
+                    descend["contact"] = {**hit, "phase": "descend_depth"}
+                    return "descend_finger_bowl_contact"
+                return None
+
             settle = servo_toward(
                 env, frozen_target, frozen_rot_exec, gripper=0.0,
                 max_steps=max(1, DESCEND_STEPS - used),
                 pos_tol_m=DESCEND_SETTLE_M, rot_tol_rad=ALIGN_ROT_TOL_RAD,
                 stall_window=STALL_WINDOW, stall_eps_m=STALL_EPS_M,
-                log=record("descend_depth"), abort_fn=abort_if_drift,
+                log=record("descend_depth"), abort_fn=_settle_abort,
                 gripper_fn=gripper_fn)
             settle = {**settle,
                       "lag_before_m": round(float(lag), 6),
@@ -1977,6 +2149,12 @@ def execute_pinch(env, *, require_cheese: bool, rest_z: float,
         "align_steps": align.get("steps"),
         "reason": descend.get("reason"),
         "steps": descend.get("steps"),
+        "entry_scheme": descend.get("scheme"),
+        "entry_segments": descend.get("segments"),
+        "entry_coarse_gap_m": descend.get("coarse_gap_m"),
+        "entry_micro_step_m": descend.get("micro_step_m"),
+        "entry_aperture": descend.get("entry_aperture"),
+        "finger_bowl_contact_during_descend": descend.get("contact"),
         "depth_settle": None if settle is None else {
             k: v for k, v in settle.items() if k not in ("actions", "trace")},
         "errors": {k: (round(v, 6) if isinstance(v, float) else _r(v) if k == "tcp" else v)
