@@ -307,13 +307,24 @@ def _grasp_bowl_legacy(env, reaching, *, require_cheese: bool, rest_z: float) ->
     return out
 
 
-def separate_gripper_from_cheese(env, reaching) -> dict:
-    """Open and lift off a sub-5 mm finger-cheese overlap.
+def separate_gripper_from_cheese(env, reaching, *, atom_check=None,
+                                hold_steps: int = 12,
+                                lift_step_m: float = 0.002,
+                                lift_steps: int = 4) -> dict:
+    """Open first, then lift only as far as needed to clear an overlap.
 
     The bowl-approach planner refuses ``start_in_collision``.  On
     C_6to1to7_r180_pinch_settle_init0 every violation was a finger against
     cream_cheese_1, deepest 0.68 mm, after the cheese skill.  This moves
     the live arm; it does not edit the collision model.
+
+    C_6to1to7_r193_init2b showed why "open and lift 30 mm in one servo" is not
+    safe: the pads were 0.58 mm inside the cheese that was still resting on the
+    bowl, so the lift carried the pads *through* the scene -- the bowl rose
+    4.7 mm and the cheese dropped 17 mm, and ``cheese_in_bowl`` was gone before
+    stage 2 could plan.  Opening in place retracts the pads without any
+    translation; translation is allowed only afterwards, in 2 mm probes, and
+    only while ``atom_check`` (the previous stage's atom) still holds.
     """
     decl = reaching.takeover_for("bowl_to_stove")
     collision = env.collision_model(grasp_body=decl.get("grasp_body"),
@@ -337,26 +348,69 @@ def separate_gripper_from_cheese(env, reaching) -> dict:
                 "deepest_m": round(deepest, 6), "n_violations": len(violations),
                 "other": other[:4]}
     pos, rot = env.tcp_pose()
-    target = np.asarray(pos, dtype=np.float64).reshape(3) + np.array([0.0, 0.0, 0.03])
-    run = servo_toward(env, target, rot, gripper=-1.0, max_steps=24,
-                       pos_tol_m=0.008, stop_when_reached=True)
-    collision2 = env.collision_model(grasp_body=decl.get("grasp_body"),
-                                     clearance=reaching.corridor_clearance_m)
-    q2 = np.asarray(env.arm_qpos(), dtype=np.float64)
-    ok2, _, left, _ = collision2._curve(q2, policy=None)
+    pos = np.asarray(pos, dtype=np.float64).reshape(3)
+    rot = np.asarray(rot, dtype=np.float64).reshape(3, 3)
+
+    def still_colliding():
+        col = env.collision_model(grasp_body=decl.get("grasp_body"),
+                                  clearance=reaching.corridor_clearance_m)
+        qq = np.asarray(env.arm_qpos(), dtype=np.float64)
+        ok_, _, left_, _ = col._curve(qq, policy=None)
+        return bool(ok_), left_
+
+    def atom_ok():
+        if atom_check is None:
+            return True, None
+        reading = atom_check()
+        return bool(reading.get("passed")), reading
+
+    # Phase A: open in place.  Translating while the pads are still inside the
+    # cheese is what dragged the bowl in r193/init2b, so the arm holds its pose.
+    hold = servo_toward(env, pos, rot, gripper=-1.0,
+                        gripper_fn=lambda: (-1.0, False, None),
+                        max_steps=int(hold_steps), pos_tol_m=0.002)
+    ok_a, left_a = still_colliding()
+    intact, reading = atom_ok()
+    lifts: list[dict] = []
+    # Phase B: only for the residual overlap, and only while the atom holds.
+    if not ok_a and intact:
+        target = pos.copy()
+        for k in range(int(lift_steps)):
+            target = target + np.array([0.0, 0.0, float(lift_step_m)])
+            leg = servo_toward(env, target, rot, gripper=-1.0, max_steps=6,
+                               pos_tol_m=0.0015, stop_when_reached=True)
+            ok_k, left_k = still_colliding()
+            intact, reading = atom_ok()
+            lifts.append({"up_m": round(float(lift_step_m * (k + 1)), 6),
+                          "steps": leg.get("steps"),
+                          "tcp": leg.get("final_tcp"),
+                          "clear": ok_k, "atom_intact": intact})
+            if ok_k or not intact:
+                break
+    ok2, left = still_colliding()
+    lift_total = 0.0 if not lifts else float(lifts[-1]["up_m"])
     return {
         "needed": True,
         "moved": True,
         "refused": False,
-        "steps": run.get("steps"),
-        "reason": run.get("reason"),
-        "lift_m": 0.03,
+        "steps": int(hold.get("steps") or 0) + sum(int(r.get("steps") or 0) for r in lifts),
+        "hold_steps": hold.get("steps"),
+        "hold_reason": hold.get("reason"),
+        "lift_legs": lifts,
+        "lift_m": round(lift_total, 6),
         "gripper_command": -1.0,
         "deepest_before_m": round(deepest, 6),
         "n_before": len(violations),
         "clear_after": bool(ok2),
         "n_after": len(left),
+        "clear_after_open_only": bool(ok_a),
+        "n_after_open_only": len(left_a),
+        "atom_intact": bool(intact),
+        "atom_reading": (None if reading is None else {
+            k: reading.get(k) for k in ("id", "passed", "upper_pos", "lower_pos")}),
         "remaining": left[:4],
         "controller_owner": "geometric_skill",
-        "evidence": "pinch_settle_init0 finger-cheese start_in_collision, max depth 0.68 mm",
+        "evidence": ("r180 open+lift start_in_collision max depth 0.68 mm; "
+                     "r193/init2b 30 mm lift dragged bowl+cheese, so open-in-place "
+                     "first and only 2 mm probes after"),
     }

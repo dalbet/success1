@@ -920,7 +920,10 @@ class Chain:
         if stage_id == "bowl_to_stove":
             from .geometric_grasp import separate_gripper_from_cheese
             self._set_phase(stage_id, "separation", "geometric_skill")
-            separation = separate_gripper_from_cheese(self.env, self.reaching)
+            _prior_check = (None if prior is None else
+                            (lambda: goals.evaluate_atom(self.env, prior["atom_def"])))
+            separation = separate_gripper_from_cheese(self.env, self.reaching,
+                                                      atom_check=_prior_check)
             out["finger_cheese_separation"] = separation
             out["separation_steps"] = int(separation.get("steps") or 0)
             self.journal.write("finger_cheese_separation", stage=stage_id, **{

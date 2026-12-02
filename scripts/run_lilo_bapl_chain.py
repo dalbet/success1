@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -205,7 +206,31 @@ def main() -> int:
             frozen_fixture_layout=init_decl.get("frozen_fixture_layout"))
         video_save = None
         if plan.get("record_video"):
-            video_save = _attach_video(env, Path(plan["record_video"]), run_id=args.run_id)
+            video_dir = Path(plan["record_video"])
+            # The plan's folder is baked in at authoring time and, when it is
+            # relative, it used to resolve against the *code* directory -- so
+            # every r189b..r193 recording landed in publish/success1/runs_lilo
+            # while the chain itself wrote to --runs-root.  Anchor a relative
+            # path on the runs root instead.
+            if not video_dir.is_absolute():
+                runs_root = getattr(args, "runs_root", "") or ""
+                if runs_root:
+                    anchored = Path(runs_root).resolve() / video_dir.name
+                    journal.write("video_dir_rebound", declared=str(video_dir),
+                                  used=str(anchored), why="relative_to_runs_root",
+                                  cwd=os.getcwd())
+                    video_dir = anchored
+            # r193/init2b reused init2's plan, and its recording was written into
+            # the *other* run's folder, which breaks "one run, one directory".
+            if args.run_id and args.run_id not in video_dir.name:
+                rebound = video_dir.with_name(f"C_6to1to7_{args.run_id}")
+                journal.write("video_dir_rebound", declared=str(video_dir),
+                              used=str(rebound), run_id=args.run_id)
+                video_dir = rebound
+            if (video_dir / "chain.mp4").exists():
+                raise SystemExit(f"refusing to overwrite {video_dir / 'chain.mp4'}; "
+                                 f"run id {args.run_id} already has a recording")
+            video_save = _attach_video(env, video_dir, run_id=args.run_id)
         policy = Pi05PolicyClient(transport=args.transport, base_url=args.policy_url,
                                   execute_horizon=args.execute_horizon,
                                   policy_seed=args.policy_seed,
