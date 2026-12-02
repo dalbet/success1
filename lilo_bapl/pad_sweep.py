@@ -1753,6 +1753,14 @@ def _descend_to_target(env, target, rot, *, record, abort_if_drift, gripper_fn,
     never get to push a rim plate through 3 mm of travel before anyone notices.
     A contact stop is a refusal, never a grasp: the caller's ``arrived`` stays
     False and the close is not attempted.
+
+    Arrival is still the frozen ``TOL_VERTICAL_M`` band.  C_6to1to7_r194_init1
+    showed why a per-goal 0.5 mm tolerance cannot be the test: this arm holds a
+    ~0.4-0.5 mm steady-state lag against its own goal, so a 0.5 mm demand never
+    becomes true and the stall detector ends the descent half a millimetre above
+    the 6 mm gate, which is *above* the pose the plan verified.  The micro goals
+    are therefore nudges: they are issued in order, a segment that does not
+    converge is not an error by itself, and only the frozen band decides arrival.
     """
     probe = contact_probe or _finger_bowl_contact
     target = np.asarray(target, dtype=np.float64).reshape(3)
@@ -1762,6 +1770,7 @@ def _descend_to_target(env, target, rot, *, record, abort_if_drift, gripper_fn,
     segments: list[dict] = []
     steps = 0
     reason = None
+    idle = 0
     for index, goal_z in enumerate(goals):
         label = "descend" if index == 0 else "descend_micro"
 
@@ -1776,21 +1785,43 @@ def _descend_to_target(env, target, rot, *, record, abort_if_drift, gripper_fn,
                 return "descend_finger_bowl_contact"
             return None
 
+        before = np.asarray(env.tcp_pose()[0], dtype=np.float64).reshape(3)
         goal = np.array([target[0], target[1], goal_z], dtype=np.float64)
         seg = servo_toward(
             env, goal, rot, gripper=0.0,
             max_steps=int(descend_steps) if index == 0 else DESCEND_MICRO_STEPS,
-            pos_tol_m=DESCEND_MICRO_TOL_M,
+            pos_tol_m=TOL_VERTICAL_M if index == 0 else DESCEND_MICRO_TOL_M,
             rot_tol_rad=ALIGN_ROT_TOL_RAD,
             stall_window=STALL_WINDOW, stall_eps_m=STALL_EPS_M,
             log=record(label), abort_fn=_abort, gripper_fn=gripper_fn)
+        after = np.asarray(env.tcp_pose()[0], dtype=np.float64).reshape(3)
         steps += int(seg.get("steps") or 0)
+        moved = float(before[2] - after[2])
         segments.append({"phase": label, "goal_z": round(float(goal_z), 6),
-                         "reason": seg.get("reason"), "steps": seg.get("steps")})
+                         "reason": seg.get("reason"), "steps": seg.get("steps"),
+                         "moved_down_m": round(moved, 6)})
         reason = seg.get("reason")
-        if reason != "reached":
+        if reason in ("descend_finger_bowl_contact", "bowl_pushed", "target_geom_drift",
+                      "aperture_drift", "aperture_unreadable",
+                      "aperture_target_overwritten", "bowl_translated_by_contact",
+                      "bowl_rotated_by_contact", "bowl_rotated_without_measured_contact",
+                      "rim_reference_moved_bowl_static"):
             break
+        if reason != "reached" and moved < 0.0002:
+            idle += 1
+            if idle >= 2:
+                break
+        else:
+            idle = 0
     final = np.asarray(env.tcp_pose()[0], dtype=np.float64).reshape(3)
+    vertical = float(final[2] - target[2])
+    in_band = abs(vertical) <= TOL_VERTICAL_M
+    if reason not in ("descend_finger_bowl_contact", "bowl_pushed", "target_geom_drift",
+                      "aperture_drift", "aperture_unreadable",
+                      "aperture_target_overwritten", "bowl_translated_by_contact",
+                      "bowl_rotated_by_contact", "bowl_rotated_without_measured_contact",
+                      "rim_reference_moved_bowl_static") and in_band:
+        reason = "reached"
     return {
         "ok": reason == "reached",
         "reason": reason,
@@ -1799,6 +1830,9 @@ def _descend_to_target(env, target, rot, *, record, abort_if_drift, gripper_fn,
         "contact": contact or None,
         "final_tcp": _r(final),
         "final_tcp_residual_m": round(float(np.linalg.norm(final - target)), 6),
+        "vertical_error_m": round(vertical, 6),
+        "arrival_band_m": TOL_VERTICAL_M,
+        "in_arrival_band": bool(in_band),
         "scheme": "coarse_then_micro",
         "coarse_gap_m": DESCEND_COARSE_GAP_M,
         "micro_step_m": DESCEND_MICRO_STEP_M,
