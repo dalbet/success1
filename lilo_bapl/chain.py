@@ -362,6 +362,19 @@ def account_physical_steps(counts: dict, *, reset_settle: int,
     }
 
 
+#: A stage that stops on the first passing atom reading can hand off a gripper
+#: that is still inside the object it just placed.  r193/init2 measured exactly
+#: that on ``cheese_to_bowl``: the cheese was resting on the open pads, one pad
+#: overlapped the bowl wall by 2.07 mm (g20), and every release from that state
+#: lost the cheese (xy 24.4 mm -> 31.4 mm against the 30 mm gate).  For a
+#: placement atom the stop therefore waits for a bounded window: this many
+#: consecutive passing checks with no finger-cheese contact, at most
+#: ``HANDOFF_MAX_EXTRA_CHECKS`` extra checks, then it stops anyway and records
+#: which window it used.  Nothing else about the stage changes.
+HANDOFF_CLEAR_CHECKS = 3
+HANDOFF_MAX_EXTRA_CHECKS = 6
+
+
 class Chain:
     def __init__(self, *, env, policy, plan: dict, journal, profile: str,
                  ledger: dict | None = None, ledger_write: bool = True,
@@ -1719,6 +1732,46 @@ class Chain:
         snap["query"] = query
         return snap
 
+    def _handoff_window_step(self, atom_kind: str, window: dict) -> dict:
+        """Decide whether a passing placement reading may end the stage.
+
+        A placement atom can read true while the cheese is still lying on the
+        open pads, and a release from that state drops it.  So the stage only
+        ends after ``HANDOFF_CLEAR_CHECKS`` consecutive passing checks that show
+        no finger-cheese contact, and it gives up waiting after
+        ``HANDOFF_MAX_EXTRA_CHECKS`` extra checks, recording which rule applied.
+        Non-placement atoms keep the plain single-reading stop: the payload of
+        those stages is the arm's own tool state, not something the fingers can
+        still be sitting in.
+        """
+        window["checks"] = int(window.get("checks") or 0) + 1
+        if atom_kind != "object_object":
+            window.update(stop=True, reason="reading_passed")
+            return window
+        contact = _gripper_object_hits(self.env, "cream_cheese_1")
+        window["finger_cheese_contact"] = contact.get("contact")
+        if contact.get("contact") is False:
+            window["clear_streak"] = int(window.get("clear_streak") or 0) + 1
+            window["clear_streak_max"] = max(window.get("clear_streak_max") or 0,
+                                             window["clear_streak"])
+            window["clear_at_check"] = window["checks"]
+        else:
+            # None means "could not read the contacts"; keep waiting on it
+            window["clear_streak"] = 0
+            window["blocked_checks"] = int(window.get("blocked_checks") or 0) + 1
+            evidence = window.setdefault("blocked_evidence", [])
+            if len(evidence) < 6:
+                evidence.append({"hits": contact.get("hits"),
+                                 "available": contact.get("available")})
+        window["extra_checks"] = window["checks"] - 1
+        if window["clear_streak"] >= HANDOFF_CLEAR_CHECKS:
+            window.update(stop=True, reason="clear_window")
+        elif window["extra_checks"] >= HANDOFF_MAX_EXTRA_CHECKS:
+            window.update(stop=True, reason="window_bound_reached")
+        else:
+            window.update(stop=False, reason=None)
+        return window
+
     def _policy_stage(self, doc: dict, *, connector_steps: int,
                       prior: dict | None = None) -> dict:
         """The policy loop, plus the execution-phase protocol.
@@ -1816,6 +1869,10 @@ class Chain:
         gens_without_improvement = 0
         last_improve_generation = 0
         n_clipped = 0
+        handoff_window = {"checks": 0, "clear_streak": 0, "clear_streak_max": 0,
+                          "blocked_checks": 0, "clear_at_check": None,
+                          "finger_cheese_contact": None, "stop": False,
+                          "reason": None}
         try:
             for index in range(action_cap):
                 pending = client.pending() if hasattr(client, "pending") else 0
@@ -2058,8 +2115,12 @@ class Chain:
                             "available": reading.get("available"),
                         }
                     if reading.get("passed"):
-                        out["stopped_by"] = "stage_goal"
-                        break
+                        self._handoff_window_step(atom_kind, handoff_window)
+                        out["handoff_window"] = dict(handoff_window)
+                        if handoff_window.get("stop"):
+                            out["stopped_by"] = "stage_goal"
+                            out["handoff_stop_rule"] = handoff_window.get("reason")
+                            break
         except (PolicyUnavailable, PolicyContractError):
             out["stopped_by"] = "policy_error"
             out["cache_at_stop"] = self._cache_at_stop("policy_error")
