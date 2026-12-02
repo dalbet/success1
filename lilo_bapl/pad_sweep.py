@@ -832,7 +832,16 @@ def _envelope_clear(shadow, chosen_name: str) -> dict:
 
 
 def _shadow_sweep(shadow, row) -> dict:
-    """Same pad-interval test as ``sweep_report``, on the shadow pose."""
+    """Same pad-interval test as ``sweep_report``, on the shadow pose.
+
+    It must also use the same thin-axis clause: ``sweep_report`` fails arrival
+    when ``|cos(jaw, thin_axis)| < THIN_COS_MIN``, i.e. beyond 19.9 deg of yaw.
+    The seam yaw scan happily produced poses at 20 and 25 deg, so plan-time and
+    arrival-time disagreed by construction: C_6to1to7_r194_init1b descended
+    cleanly to within 0.51 mm and then refused its own pose with
+    ``wall_not_in_pad_sweep`` (thin_cosine 0.9065).  Checking it here means the
+    planner only offers poses the arrival test can accept.
+    """
     raw, data = shadow.raw, shadow.data
     tcp = np.asarray(data.site_xpos[shadow.eef_site_id], dtype=np.float64).reshape(3)
     rot = np.asarray(data.site_xmat[shadow.eef_site_id], dtype=np.float64).reshape(3, 3)
@@ -864,11 +873,20 @@ def _shadow_sweep(shadow, row) -> dict:
     pad_z = float(np.mean([pads[0]["center"][2], pads[1]["center"][2]]))
     tan_overlap = not (box_tan[1] < -tan_half or box_tan[0] > tan_half)
     vert_overlap = not (box_vert[1] < pad_z - vert_half or box_vert[0] > pad_z + vert_half)
+    thin = np.asarray(row["thin_axis"], dtype=np.float64).reshape(3)
+    thin_xy = np.array([thin[0], thin[1], 0.0])
+    jaw_xy = np.array([float(jaw[0]), float(jaw[1]), 0.0])
+    cosine = None
+    if float(np.linalg.norm(jaw_xy)) > 1e-6 and float(np.linalg.norm(thin_xy)) > 1e-6:
+        cosine = abs(float(np.dot(jaw_xy / np.linalg.norm(jaw_xy),
+                                  thin_xy / np.linalg.norm(thin_xy))))
     return {
-        "ok": bool(between and tan_overlap and vert_overlap),
+        "ok": bool(between and tan_overlap and vert_overlap and cosine is not None
+                   and cosine >= THIN_COS_MIN),
         "between_inner_faces": bool(between),
         "tangent_overlap": bool(tan_overlap),
         "vertical_overlap": bool(vert_overlap),
+        "thin_cosine": None if cosine is None else round(float(cosine), 6),
     }
 
 
