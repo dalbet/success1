@@ -35,11 +35,24 @@ RUNS = ROOT / "runs_pi05"
 def _atomic_write(path: Path, payload: Any) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + f".tmp{os.getpid()}")
-    with open(tmp, "w") as handle:
-        json.dump(payload, handle, indent=1, default=str)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(tmp, path)
+    for attempt in (0, 1):
+        try:
+            with open(tmp, "w") as handle:
+                json.dump(payload, handle, indent=1, default=str)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, path)
+            return path
+        except ValueError as exc:
+            # A recording bug must not destroy the run: r196/init1c lost a
+            # whole stage to "Circular reference detected" while writing the
+            # carry evidence, after the carry itself had already been judged.
+            # The second attempt keeps the readable repr instead of the tree.
+            if attempt or "Circular reference" not in str(exc):
+                raise
+            payload = {"serialisation_error": f"{type(exc).__name__}: {exc}",
+                       "note": "the evidence tree contained a cycle; this is its repr",
+                       "repr": repr(payload)[:400000]}
     return path
 
 

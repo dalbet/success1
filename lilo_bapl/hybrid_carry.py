@@ -7,6 +7,7 @@ written except through ``env.step``.
 
 from __future__ import annotations
 
+import copy
 import math
 from typing import Any, Callable
 
@@ -70,6 +71,8 @@ CARRY_YAW_VARIANTS_DEG = (0.0, 90.0, 180.0, 270.0)
 #: and only reach it when the straight line is refused (the joint-space search
 #: is the slow fallback).
 CARRY_VARIANT_TIME_LIMIT_S = 2.5
+#: deterministic random IK seeds per candidate (see _segment_seeds)
+CARRY_RANDOM_SEEDS = 24
 
 
 def _yaw_variant(rot, deg: float) -> np.ndarray:
@@ -407,7 +410,9 @@ def release_allowed(env) -> dict:
     return {"allowed": bool(support["passed"]), "support": support}
 
 
-def _segment_seeds(q_seed) -> list[np.ndarray]:
+def _segment_seeds(q_seed, joint_low=None, joint_high=None,
+                   rng: np.random.Generator | None = None,
+                   n_random: int = 0) -> list[np.ndarray]:
     """IK seeds for one carry segment: the live arm, then its reconfigurations.
 
     A carry segment is judged by the same terminal contact policy and the same
@@ -435,17 +440,35 @@ def _segment_seeds(q_seed) -> list[np.ndarray]:
         wrist = elbow.copy()
         wrist[6] = base[6] + roll
         seeds.append(wrist)
-    # clip to the declared joint box and drop duplicates, so the row that is
-    # tried is the row that is recorded
-    low, high = -2.8973, 2.8973
+    # clip to the *declared per-joint box* and drop duplicates, so the row that
+    # is tried is the row that is recorded.  A single symmetric clip is wrong
+    # here: joint2 is [-1.7628, 1.7628] and joint6 is [-0.0175, 3.7525].
+    low = (np.asarray(joint_low, dtype=np.float64).reshape(7) if joint_low is not None
+           else np.array([-2.8973, -1.7628, -2.8973, -3.0718, -2.8973, -0.0175, -2.8973]))
+    high = (np.asarray(joint_high, dtype=np.float64).reshape(7) if joint_high is not None
+            else np.array([2.8973, 1.7628, 2.8973, -0.0698, 2.8973, 3.7525, 2.8973]))
     rows, seen = [], set()
-    for seed in seeds:
-        clipped = np.clip(seed, low, high)
+
+    def _push(candidate) -> None:
+        clipped = np.clip(np.asarray(candidate, dtype=np.float64).reshape(7), low, high)
         key = tuple(np.round(clipped, 6))
         if key in seen:
-            continue
+            return
         seen.add(key)
         rows.append(clipped)
+
+    for seed in seeds:
+        _push(seed)
+    if n_random > 0:
+        # The live posture is one point of a seven-dimensional space, and a
+        # local Jacobian IK can fail to leave its basin: r196/init1c recorded
+        # pos_error 0.203 m with every joint pushed onto a limit from all eight
+        # structured seeds.  Deterministic samples of the declared joint box are
+        # neutral (they encode nothing about the scene or the initial state) and
+        # give the same terminal policy a chance to accept some branch.
+        gen = rng or np.random.default_rng(0)
+        for _ in range(int(n_random)):
+            _push(low + (high - low) * gen.random(7))
     return rows
 
 
@@ -516,10 +539,19 @@ def execute_loaded_carry(env, *, reaching, prior_atom: dict | None,
     policy = contact_policy("bowl_to_stove")
     shadow = env.shadow()
     q_now = shadow.get_arm()
+    joint_low = np.asarray(shadow.joint_low, dtype=np.float64).reshape(7)
+    joint_high = np.asarray(shadow.joint_high, dtype=np.float64).reshape(7)
+    out["start_q"] = [round(float(v), 6) for v in q_now]
+    out["start_tcp"] = [round(float(v), 6) for v in np.asarray(env.tcp_pose()[0]).reshape(3)]
 
-    def plan_segment(label, tcp_pos, tcp_rot, seed, *, time_limit_s=None, waiver=False):
+    def plan_segment(label, tcp_pos, tcp_rot, seed, *, time_limit_s=None, waiver=False,
+                     n_random=None):
         planned = motion_mod.plan_to_pose(
-            collision, tcp_pos, tcp_rot, seeds=_segment_seeds(seed),
+            collision, tcp_pos, tcp_rot,
+            seeds=_segment_seeds(seed, joint_low=joint_low, joint_high=joint_high,
+                                 rng=np.random.default_rng(0),
+                                 n_random=(CARRY_RANDOM_SEEDS if n_random is None
+                                           else int(n_random))),
             rng=np.random.default_rng(0),
             time_limit_s=float(time_limit_s or cfg["planner_time_limit_s"]),
             max_nodes=int(cfg["planner_max_nodes"]),
@@ -611,8 +643,12 @@ def execute_loaded_carry(env, *, reaching, prior_atom: dict | None,
         if chosen is None:
             last = next((r for r in reversed(carry_attempts) if r.get("reason")), {})
             out["reason"] = f"plan_failed:carry:{last.get('reason')}"
-            out["failed_plan"] = last.get("failed_plan") or {}
-            out["failed_plan"].update({"segment": "upright", "attempts": carry_attempts[-6:],
+            # copy, never alias: ``attempts`` below contains the row whose own
+            # ``failed_plan`` is this dict, and aliasing it made the evidence
+            # writer raise "Circular reference detected" (r196/init1c stage 2)
+            out["failed_plan"] = copy.deepcopy(last.get("failed_plan") or {})
+            out["failed_plan"].update({"segment": "upright",
+                                       "attempts": copy.deepcopy(carry_attempts[-6:]),
                                        "yaw_deg": last.get("yaw_deg")})
             return out
         out["transport_yaw_deg"] = chosen["yaw_deg"]
