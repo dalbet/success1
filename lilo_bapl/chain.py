@@ -48,6 +48,7 @@ from . import boundary as boundary_mod
 from . import goals
 from . import grasp_confirm as grasp_mod
 from . import hybrid_carry as hybrid_mod
+from . import motion as motion_mod
 from .motion import MotionError
 from .reaching import ReachingModule, TargetObject, reset_reference_rot
 
@@ -398,6 +399,10 @@ class Chain:
         self.journal = journal
         self.profile = profile
         self.simulated = bool(simulated)
+        # declared controller convention; "stored" is what every plan before
+        # r195 was recorded under, so an unset plan cannot change old behaviour
+        self.goal_reference = motion_mod.set_goal_reference(
+            str((self.plan.get("controller") or {}).get("goal_reference") or "stored"))
         self.ledger = ledger if ledger is not None else budget_mod.load()
         self.ledger_write = bool(ledger_write) and not self.simulated
         self.ledger_path = ledger_path

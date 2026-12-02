@@ -1182,6 +1182,50 @@ def _rotvec_from_matrix(mat) -> np.ndarray:
     return axis / norm * angle
 
 
+#: How ``servo_toward`` forms the position command for a controller that is in
+#: robosuite's default "achieved" goal mode (``goal = ref_pos + delta``).
+#:
+#: ``"stored"``    read ``part.goal_pos`` back as the reference.  Equivalent to
+#:                the error while the arm tracks its command; when the arm moves
+#:                less than the command it folds the previous command back in
+#:                (``d_n = desired - (pos_{n-1} + d_{n-1})``), alternates
+#:                large/near-zero, and ends in the stall detector.
+#: ``"achieved"``  use the achieved pose, which is the reference the controller
+#:                itself will use.  This is the honest error command.
+#:
+#: The default stays ``"stored"`` so every plan written before r195 keeps
+#: behaving exactly as it was recorded.  A plan opts in with
+#: ``"controller": {"goal_reference": "achieved"}``; the chain applies it.
+_GOAL_REFERENCE_MODE = "stored"
+
+
+def set_goal_reference(mode: str) -> str:
+    """Select the position-reference mode used by ``servo_toward``."""
+    global _GOAL_REFERENCE_MODE
+    chosen = str(mode or "stored")
+    if chosen not in ("stored", "achieved"):
+        raise ValueError(f"unknown goal reference mode: {mode!r}")
+    _GOAL_REFERENCE_MODE = chosen
+    return _GOAL_REFERENCE_MODE
+
+
+def goal_reference() -> str:
+    return _GOAL_REFERENCE_MODE
+
+
+def _goal_reference_is_achieved(part) -> bool:
+    """Does this controller build its goal from the achieved pose?
+
+    ``robosuite`` OSC/IK parts update ``goal = ref_pos + delta`` in "achieved"
+    mode (the default) and ``goal = goal + delta`` in "desired" mode.  Reading
+    ``part.goal_pos`` back as the reference is only valid for the second one.
+    Missing evidence is treated as "achieved", because that is the default the
+    controller is constructed with.
+    """
+    mode = getattr(part, "_goal_update_mode", "achieved")
+    return str(mode) != "desired"
+
+
 def servo_toward(env, target_pos, target_rot, *, gripper: float, max_steps: int = 40,
                   pos_tol_m: float = 0.008, rot_tol_rad: float = 0.08,
                   stall_window: int = 12, stall_eps_m: float = 0.0015,
@@ -1256,8 +1300,23 @@ def servo_toward(env, target_pos, target_rot, *, gripper: float, max_steps: int 
             desired_rot = rot
         goal_pos = np.asarray(part.goal_pos, dtype=np.float64).reshape(3)
         goal_rot = np.asarray(part.goal_ori, dtype=np.float64).reshape(3, 3)
+        # The controller builds its goal from *its own* declared reference: in
+        # "achieved" mode ``set_goal`` sets ``goal = ref_pos + delta``, so the
+        # goal read here is last step's ``pos + delta``, not a live target.
+        # Subtracting that stale goal folds the previous command back into the
+        # new one: d_n = desired - (pos_{n-1} + d_{n-1}).  It cancels out while
+        # the arm tracks (then goal_{n-1} == pos_n), but if the arm lags more
+        # than the command - which is exactly what a blocked or stiff pose does
+        # - it alternates large/near-zero commands and the arm creeps.
+        # C_6to1to7_r195_init2 hit this 118 mm above the bowl: commands of
+        # ~19 mm per step produced 0.05 mm of travel, then the stall detector
+        # fired.  A plan can therefore opt into the controller's own reference
+        # (``"controller": {"goal_reference": "achieved"}``); the default keeps
+        # the stored-goal behaviour every earlier plan was recorded under.
+        ref = to_base(pos) if (_GOAL_REFERENCE_MODE == "achieved"
+                               and _goal_reference_is_achieved(part)) else goal_pos
         raw = np.zeros(7, dtype=np.float64)
-        raw[:3] = (to_base(desired_pos) - goal_pos) / max(float(out_max[0]), 1e-6)
+        raw[:3] = (to_base(desired_pos) - ref) / max(float(out_max[0]), 1e-6)
         raw[3:6] = (_rotvec_from_matrix(desired_rot @ goal_rot.T)
                     / max(float(out_max[3]), 1e-6))
         raw[6] = float(grip_cmd)
