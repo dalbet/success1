@@ -85,6 +85,12 @@ CARRY_LADDER_FRACS = (0.5, 1.0)
 #: terminal policy are the same ones every other candidate is judged by.
 CARRY_LADDER_TIME_LIMIT_S = 6.0
 
+#: One increment of the wrist turn that levels the bowl above the stove.  A
+#: single hop has to solve the whole turn inside one RRT budget and was refused
+#: on every heading (r196 offline ``ladder_level_fix2``); the turn is at most a
+#: few tenths of a radian from the recorded grasp, so stepping it is cheap.
+CARRY_LEVEL_STEP_RAD = 0.10
+
 
 def _interp_rot(rot_a, rot_b, t: float) -> np.ndarray:
     """Rotation part-way from ``rot_a`` to ``rot_b`` (world-frame axis-angle)."""
@@ -573,13 +579,22 @@ def execute_loaded_carry(env, *, reaching, prior_atom: dict | None,
     tcp_rot_now = np.asarray(env.tcp_pose()[1], dtype=np.float64).reshape(3, 3)
 
     def plan_segment(label, tcp_pos, tcp_rot, seed, *, time_limit_s=None, waiver=False,
-                     n_random=None):
+                     n_random=None, start_q=None):
         # plan_to_pose starts from shadow.get_arm(), and it leaves the shadow at
         # whatever IK solution it last checked.  Without this restore every
         # attempt after the first planned from a leftover solution instead of
         # from the live arm: r196/init1d's later attempts reported
         # start_in_collision and IK pushed onto the joint limits because of it.
-        shadow.set_arm(q_now)
+        #
+        # ``start_q`` is the node the previous rung of a ladder ends on.  Every
+        # rung is planned *before* any of them is executed, so a rung planned
+        # from the live arm would be executed from the previous rung's end and
+        # the edge between the two would never be checked (r196 offline
+        # ``ladder_level_fix2`` measured exactly that: rung 2 refused with
+        # start_in_collision because its planned start was the live posture,
+        # not the node the arm will actually be holding).
+        q_start = q_now if start_q is None else np.asarray(start_q, dtype=np.float64).reshape(7)
+        shadow.set_arm(q_start)
         shadow.forward()
         planned = motion_mod.plan_to_pose(
             collision, tcp_pos, tcp_rot,
@@ -595,6 +610,8 @@ def execute_loaded_carry(env, *, reaching, prior_atom: dict | None,
             start_clearance_waiver=bool(waiver))
         planned["segment"] = label
         planned["ik_seeds_tried"] = [row.get("seed") for row in (planned.get("ik") or [])]
+        if start_q is not None:
+            planned["planned_from"] = "previous_rung_end"
         shadow.set_arm(q_now)
         shadow.forward()
         return planned
@@ -674,40 +691,62 @@ def execute_loaded_carry(env, *, reaching, prior_atom: dict | None,
         tcp_start = np.asarray(out["start_tcp"], dtype=np.float64).reshape(3)
         for yaw_deg in CARRY_YAW_VARIANTS_DEG:
             rot_lvl = _yaw_variant(up_rot, yaw_deg)
-            tcp_hover, _ = tcp_for_bowl_pose(payload, place_pos, rot_lvl)
-            tcp_down, _ = tcp_for_bowl_pose(payload, down_pos, rot_lvl)
-            rungs = [(f"ladder_{int(round(float(frac) * 100)):03d}",
-                      tcp_start + (tcp_hover - tcp_start) * float(frac),
-                      tcp_rot_now)
-                     for frac in CARRY_LADDER_FRACS]
-            # turn the bowl level in place at that height, then descend onto the
-            # stove; every rung after the first starts from the previous path end
-            rungs.append(("ladder_level", tcp_hover, rot_lvl))
-            rungs.append(("descend", tcp_down, rot_lvl))
-            row = {"yaw_deg": float(yaw_deg), "ok": False, "segments": []}
-            ladder_rows.append(row)
-            segs = []
-            seed = q_now
-            failed = None
-            for label, pos_i, rot_i in rungs:
-                planned = plan_segment(label, pos_i, rot_i, seed,
-                                       time_limit_s=CARRY_LADDER_TIME_LIMIT_S,
-                                       waiver=(not segs))
-                row["segments"].append(_segment_row(planned))
-                if not planned.get("ok"):
-                    failed = (label, planned)
-                    break
-                segs.append(planned)
-                seed = np.asarray(planned["path"][-1], dtype=np.float64)
-            if failed is not None:
-                row["reason"] = f"plan_failed:{failed[0]}:{failed[1].get('reason')}"
-                row["failed_plan"] = {k: v for k, v in failed[1].items() if k != "path"}
-                continue
-            row["ok"] = True
-            chosen = {"yaw_deg": float(yaw_deg), "lift_extra_m": None,
-                      "paths": segs, "rot": rot_lvl, "bowl_z": float(bowl_now[2]),
-                      "ladder": True}
-            break
+            tcp_hover, tcp_hover_rot = tcp_for_bowl_pose(payload, place_pos, rot_lvl)
+            tcp_down, tcp_down_rot = tcp_for_bowl_pose(payload, down_pos, rot_lvl)
+            # The turn that levels the bowl is a rotation of the *tool*, not of
+            # the bowl matrix: mixing the two measured 3.13 rad on a bowl that
+            # is 0.264 rad off level (r196 offline ``ladder_level_fix``).  Step
+            # it in declared increments so no single rung has to solve the whole
+            # turn, and keep the rung count from a fixed increment rather than
+            # from whatever the wrist happens to allow.
+            turn_rv = np.asarray(motion_mod._rotvec(tcp_rot_now, tcp_hover_rot),
+                                 dtype=np.float64).reshape(3)
+            turn_ang = float(np.linalg.norm(turn_rv))
+            turn_steps = max(1, int(math.ceil(turn_ang / CARRY_LEVEL_STEP_RAD)))
+            for stepped in (False, True):
+                rungs = [(f"ladder_{int(round(float(frac) * 100)):03d}",
+                          tcp_start + (tcp_hover - tcp_start) * float(frac), tcp_rot_now)
+                         for frac in CARRY_LADDER_FRACS]
+                if stepped:
+                    for k in range(1, turn_steps + 1):
+                        rungs.append((f"level_{k:02d}of{turn_steps:02d}", tcp_hover,
+                                      _interp_rot(tcp_rot_now, tcp_hover_rot,
+                                                  k / float(turn_steps))))
+                else:
+                    rungs.append(("ladder_level", tcp_hover, tcp_hover_rot))
+                rungs.append(("descend", tcp_down, tcp_down_rot))
+                row = {"yaw_deg": float(yaw_deg), "ok": False, "segments": [],
+                       "level_stepped": bool(stepped),
+                       "level_turn_rad": round(turn_ang, 4), "level_steps": turn_steps}
+                ladder_rows.append(row)
+                segs = []
+                seed = q_now
+                failed = None
+                for label, pos_i, rot_i in rungs:
+                    # every rung is planned from the node the previous rung ends
+                    # on: planning them all from the live arm would leave the
+                    # joins between rungs unchecked (r196 offline fix2)
+                    planned = plan_segment(label, pos_i, rot_i, seed,
+                                           time_limit_s=CARRY_LADDER_TIME_LIMIT_S,
+                                           waiver=(not segs),
+                                           start_q=(None if not segs else seed))
+                    row["segments"].append(_segment_row(planned))
+                    if not planned.get("ok"):
+                        failed = (label, planned)
+                        break
+                    segs.append(planned)
+                    seed = np.asarray(planned["path"][-1], dtype=np.float64)
+                if failed is not None:
+                    row["reason"] = f"plan_failed:{failed[0]}:{failed[1].get('reason')}"
+                    row["failed_plan"] = {k: v for k, v in failed[1].items() if k != "path"}
+                    continue
+                row["ok"] = True
+                chosen = {"yaw_deg": float(yaw_deg), "lift_extra_m": None,
+                          "paths": segs, "rot": rot_lvl, "bowl_z": float(bowl_now[2]),
+                          "ladder": True, "ladder_level_stepped": bool(stepped)}
+                break
+            if chosen is not None:
+                break
         out["ladder_attempts"] = ladder_rows
     if chosen is None:
         # A lift the whole arm cannot make is not the only way to the stove: the
