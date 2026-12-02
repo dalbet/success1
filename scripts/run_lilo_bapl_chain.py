@@ -222,8 +222,12 @@ def main() -> int:
                     video_dir = anchored
             # r193/init2b reused init2's plan, and its recording was written into
             # the *other* run's folder, which breaks "one run, one directory".
+            # Run ids here already carry the C_6to1to7_ prefix; prefixing again
+            # created chains/C_6to1to7_C_6to1to7_r193_init2c for init2c.
             if args.run_id and args.run_id not in video_dir.name:
-                rebound = video_dir.with_name(f"C_6to1to7_{args.run_id}")
+                folder_name = (str(args.run_id) if str(args.run_id).startswith("C_6to1to7_")
+                               else f"C_6to1to7_{args.run_id}")
+                rebound = video_dir.with_name(folder_name)
                 journal.write("video_dir_rebound", declared=str(video_dir),
                               used=str(rebound), run_id=args.run_id)
                 video_dir = rebound
