@@ -1512,10 +1512,32 @@ def execute_joint_path(env, path, *, gripper: float = 1.0, max_steps: int = 320,
     # infer from the residual.
     if reached and final_settle_steps > 0:
         goal_wp_pos, goal_wp_rot = tcp_waypoints[-1]
+        settle_goal = "path_end"
+        if task_pos_arr is not None and task_rot_arr is not None:
+            s_pos, s_rot = env.tcp_pose()
+            inside, _, _ = entry_inside(
+                np.asarray(s_pos, dtype=np.float64).reshape(3),
+                np.asarray(s_rot, dtype=np.float64).reshape(3, 3))
+            if not inside:
+                # The path end is inside the *tracking* tolerance while the
+                # skill's entry pose is not (r188d/init1: 0.0795 rad at the path
+                # end, 0.1172 rad from the task pose, over the 0.1 rad entry
+                # tolerance).  Stopping there would report arrival at a pose the
+                # skill was not asked for, so the bounded settle closes the loop
+                # on the task pose instead.  Bounded by final_settle_steps and
+                # max_steps; the error is still measured and recorded.
+                goal_wp_pos, goal_wp_rot = task_pos_arr, task_rot_arr
+                settle_goal = "task_pose"
         while settle_used < final_settle_steps and steps < max_steps:
-            pos, _ = env.tcp_pose()
-            residual = float(np.linalg.norm(np.asarray(pos) - goal_wp_pos))
-            if final_tol_m is not None and residual <= float(final_tol_m):
+            pos, rot = env.tcp_pose()
+            pos = np.asarray(pos, dtype=np.float64).reshape(3)
+            rot = np.asarray(rot, dtype=np.float64).reshape(3, 3)
+            residual = float(np.linalg.norm(pos - goal_wp_pos))
+            residual_rot = float(np.linalg.norm(_rotvec_from_matrix(goal_wp_rot @ rot.T)))
+            if settle_goal == "task_pose":
+                if residual <= float(tcp_tol_m) and residual_rot <= float(rot_tol_rad):
+                    break
+            elif final_tol_m is not None and residual <= float(final_tol_m):
                 break
             _, _, stopped = servo_step(goal_wp_pos, goal_wp_rot)
             settle_used += 1
@@ -1533,6 +1555,7 @@ def execute_joint_path(env, path, *, gripper: float = 1.0, max_steps: int = 320,
     # The waypoint loop's ``reached`` flag is only permission to settle. The
     # recorded result is the pose after settle, and an abort or env stop
     # cancels it.
+    settle_goal = "none"
     reached_path_end = (not abort_reason) and (not stopped_run) and (
         residual_m <= float(tcp_tol_m) and residual_rot <= float(rot_tol_rad))
     task_pos_err = None
@@ -1573,6 +1596,7 @@ def execute_joint_path(env, path, *, gripper: float = 1.0, max_steps: int = 320,
         "ok": bool(reached),
         "reached_path_end": bool(reached_path_end),
         "reached_task_target": reached_task_target,
+        "settle_goal": settle_goal,
         "loop_stop": loop_stop,
         "task_pos_error_m": None if task_pos_err is None else round(task_pos_err, 6),
         "task_rot_error_rad": None if task_rot_err is None else round(task_rot_err, 6),

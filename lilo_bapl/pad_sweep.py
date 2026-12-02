@@ -491,7 +491,7 @@ def parallel_jaw_error(rot_a, rot_b) -> dict:
             "half_turn_used": bool(flipped < directed)}
 
 
-def _jaw_frame(row, bowl_pos, prefer_rot=None):
+def _jaw_frame(row, bowl_pos, prefer_rot=None, yaw_rad: float = 0.0):
     thin = np.array([row["thin_axis"][0], row["thin_axis"][1], 0.0])
     if float(np.linalg.norm(thin)) < 1e-6:
         return None
@@ -515,6 +515,10 @@ def _jaw_frame(row, bowl_pos, prefer_rot=None):
         choice["error"] = err
         choice["as_framed_rad"] = round(_rotvec_norm(
             np.column_stack([x_axis, y_axis, z_axis]), prefer_rot), 6)
+    if abs(float(yaw_rad)) > 1e-12:
+        c, sn = np.cos(float(yaw_rad)), np.sin(float(yaw_rad))
+        rot = rot @ np.array([[c, -sn, 0.0], [sn, c, 0.0], [0.0, 0.0, 1.0]])
+        choice = dict(choice, yaw_rad=round(float(yaw_rad), 6))
     base_z = float(row["pos"][2] - (rot @ np.array([0.0, 0.0, -0.0036]))[2])
     return thin, rot, base_z, choice
 
@@ -564,6 +568,156 @@ def _set_shadow_half_gap(shadow, half_gap: float) -> None:
                        ("gripper0_right_finger_joint2", -1.0)):
         jid = int(mujoco.mj_name2id(raw, mujoco.mjtObj.mjOBJ_JOINT, name))
         data.qpos[int(raw.jnt_qposadr[jid])] = sign * joint
+
+
+# -- where would the pads actually close? -----------------------------------
+# The bowl rim is not a smooth wall: it is a ring of 19 slanted plates, each
+# 2.56 x 18.70 x 37.50 mm (half extents 1.28 x 9.34 x 18.75 mm), 1.28 mm thick.
+# Two different failures came from misreading that ring and calling both of them
+# "contact":
+#
+#   r191/init2  the pads bit one plate at 0.9501 and 0.9368 m (13.3 mm apart),
+#               i.e. one pad above the plate's top edge and one far below it, so
+#               the bowl pivoted on the line between them (tilt 0.388 rad);
+#   r192/init2  both pads closed on the same plate's *top edge* (0.9487 and
+#               0.9500 m, 0.6-1.8 mm below the edge), a line contact again, and
+#               the bowl rolled off it (tilt 0.430 rad).
+#
+# A pinch that carries the bowl puts the ring's cross-section between the pads:
+# the pads sit on *different* plates, the height difference is a real face
+# (5..12 mm of an 18.75 mm plate), and the lower pad is well below the plate's
+# top edge.  Those three quantities are measured on the shadow model, closed to
+# first touch, so the choice does not depend on a guessed closing aperture.
+PINCH_TOUCH_M = 3.0e-4
+PINCH_SPAN_BAND_M = (0.005, 0.012)
+PINCH_EDGE_CLEAR_MIN_M = 0.0025
+PINCH_CLOSE_HALF_GAPS_M = tuple(round(0.0140 - 0.0002 * k, 5) for k in range(0, 65))
+# The height at which the pads bite the ring is what decides the contact pattern,
+# so the window is scanned instead of assuming the lowest feasible height.  The
+# middle of the window is tried first: both edges are known failure modes
+# (12 mm bites the plate's top edge on init2, 26 mm only catches the lip).
+HEIGHT_SCAN_M = tuple(round(0.012 + 0.002 * k, 4) for k in range(0, 8))
+HEIGHT_SCAN_ORDER_M = tuple(
+    sorted(HEIGHT_SCAN_M, key=lambda h: (abs(h - 0.019), -h)))
+# A radial jaw closes on one plate's two faces, which is a line contact and lets
+# the bowl pivot (r189b 0.410 rad, r191 0.388 rad, r192 0.430 rad).  Turning the
+# jaw about the tool axis puts the pads across the *seam* between two plates, and
+# that is the only pattern with a recorded level lift (init0/g33: 9.8 mm span,
+# pads on g34 and g33).  The offsets are searched, not assumed: on init2 the
+# radial frame has no such pose and +25 deg on g23 does (9.98 mm, g23/g22).
+SEAM_YAW_DEG = tuple(sorted(
+    (v for d in (10.0, 15.0, 20.0, 25.0, 30.0) for v in (d, -d)), key=abs))
+SEAM_HEIGHT_M = (0.014, 0.016, 0.018, 0.020, 0.022)
+PAD_GEOM_NAMES = ("gripper0_right_finger1_pad_collision",
+                  "gripper0_right_finger2_pad_collision")
+
+
+def _bowl_collision_geoms(raw) -> list[int]:
+    """Bowl collision geoms only.
+
+    ``*_g0`` is the scanned visual mesh with ``contype = conaffinity = 0``: the
+    pads sit *inside* it, so counting it would report a touch at the open
+    aperture and make every candidate look like a pinch.
+    """
+    import mujoco
+    out = []
+    for gid in range(int(raw.ngeom)):
+        name = mujoco.mj_id2name(raw, mujoco.mjtObj.mjOBJ_GEOM, gid) or ""
+        body = mujoco.mj_id2name(raw, mujoco.mjtObj.mjOBJ_BODY,
+                                 int(raw.geom_bodyid[gid])) or ""
+        if "akita_black_bowl" not in name and "akita_black_bowl" not in body:
+            continue
+        if int(raw.geom_contype[gid]) == 0 and int(raw.geom_conaffinity[gid]) == 0:
+            continue
+        out.append(gid)
+    return out
+
+
+def _box_top_z(raw, data, gid: int) -> float:
+    """World top edge of a box geom (the rim plates are boxes)."""
+    import mujoco
+    if int(raw.geom_type[gid]) != int(mujoco.mjtGeom.mjGEOM_BOX):
+        return float(data.geom_xpos[gid][2])
+    pos = np.asarray(data.geom_xpos[gid], dtype=np.float64).reshape(3)
+    mat = np.asarray(data.geom_xmat[gid], dtype=np.float64).reshape(3, 3)
+    size = np.asarray(raw.geom_size[gid], dtype=np.float64).reshape(3)
+    return float(max(pos[2] + (mat @ (np.array([sx, sy, sz]) * size))[2]
+                     for sx in (-1.0, 1.0) for sy in (-1.0, 1.0) for sz in (-1.0, 1.0)))
+
+
+def predict_pinch(shadow) -> dict:
+    """Close the shadow jaw to first touch and report where each pad lands.
+
+    Read-only with respect to the live sim: only ``shadow.data`` moves.
+    """
+    import mujoco
+    raw, data = shadow.raw, shadow.data
+    pads = [int(mujoco.mj_name2id(raw, mujoco.mjtObj.mjOBJ_GEOM, name))
+            for name in PAD_GEOM_NAMES]
+    if any(p < 0 for p in pads):
+        return {"ok": False, "reason": "pad_geom_missing"}
+    geoms = _bowl_collision_geoms(raw)
+    if not geoms:
+        return {"ok": False, "reason": "no_bowl_collision_geom"}
+    first: dict[int, dict] = {}
+    for half in PINCH_CLOSE_HALF_GAPS_M:
+        _set_shadow_half_gap(shadow, float(half))
+        shadow.forward()
+        for pad in pads:
+            if pad in first:
+                continue
+            hits = []
+            for gid in geoms:
+                buf = np.zeros(6, dtype=np.float64)
+                dist = float(mujoco.mj_geomDistance(raw, data, pad, gid, 0.05, buf))
+                if dist <= PINCH_TOUCH_M:
+                    hits.append({"gid": gid, "dist_m": dist,
+                                 "point": [round(float(v), 6) for v in buf[3:6]]})
+            if hits:
+                hits.sort(key=lambda h: h["dist_m"])
+                first[pad] = {"half_gap_m": float(half), "hits": hits[:4]}
+        if len(first) == len(pads):
+            break
+    if len(first) < len(pads):
+        return {"ok": False, "reason": "pad_never_contacted_bowl",
+                "n_contacted": len(first)}
+
+    per_pad = []
+    for pad in pads:
+        entry = first[pad]
+        best = entry["hits"][0]
+        z = float(np.mean([h["point"][2] for h in entry["hits"]]))
+        per_pad.append({
+            "pad": mujoco.mj_id2name(raw, mujoco.mjtObj.mjOBJ_GEOM, pad),
+            "half_gap_m": round(entry["half_gap_m"], 5),
+            "z_m": round(z, 6),
+            "plate": mujoco.mj_id2name(raw, mujoco.mjtObj.mjOBJ_GEOM, best["gid"]),
+            "plate_top_z": round(_box_top_z(raw, data, best["gid"]), 6),
+            "plates_touched": sorted({mujoco.mj_id2name(raw, mujoco.mjtObj.mjOBJ_GEOM, h["gid"])
+                                      for h in entry["hits"]}),
+        })
+    zs = [p["z_m"] for p in per_pad]
+    span = abs(zs[0] - zs[1])
+    low = per_pad[0] if zs[0] <= zs[1] else per_pad[1]
+    low_below_edge = float(low["plate_top_z"]) - float(low["z_m"])
+    same_plate = bool(set(per_pad[0]["plates_touched"]) & set(per_pad[1]["plates_touched"]))
+    checks = {
+        "different_plates": not same_plate,
+        "span_in_band": PINCH_SPAN_BAND_M[0] <= span <= PINCH_SPAN_BAND_M[1],
+        "lower_pad_below_edge": low_below_edge >= PINCH_EDGE_CLEAR_MIN_M,
+    }
+    return {
+        "ok": bool(all(checks.values())),
+        "checks": checks,
+        "span_m": round(float(span), 6),
+        "lower_below_edge_m": round(float(low_below_edge), 6),
+        "pads": per_pad,
+        "band": {"span_m": list(PINCH_SPAN_BAND_M),
+                 "lower_below_edge_m": PINCH_EDGE_CLEAR_MIN_M,
+                 "touch_m": PINCH_TOUCH_M},
+        "reason": None if all(checks.values()) else ",".join(
+            k for k, v in checks.items() if not v),
+    }
 
 
 def _envelope_clear(shadow, chosen_name: str) -> dict:
@@ -675,10 +829,11 @@ def mujoco_name(raw, geom_name: str) -> int:
     return int(mujoco.mj_name2id(raw, mujoco.mjtObj.mjOBJ_GEOM, geom_name))
 
 
-def _open_pose(shadow, row, bowl_pos, z_up: float, seed, prefer_rot=None) -> dict | None:
+def _open_pose(shadow, row, bowl_pos, z_up: float, seed, prefer_rot=None,
+               yaw_rad: float = 0.0) -> dict | None:
     """Place the narrowed hand on the shadow model. Does not touch live qpos."""
     from .motion import solve_ik
-    framed = _jaw_frame(row, bowl_pos, prefer_rot=prefer_rot)
+    framed = _jaw_frame(row, bowl_pos, prefer_rot=prefer_rot, yaw_rad=yaw_rad)
     if framed is None:
         return None
     thin, rot, base_z, choice = framed
@@ -691,10 +846,16 @@ def _open_pose(shadow, row, bowl_pos, z_up: float, seed, prefer_rot=None) -> dic
     shadow.forward()
     envelope = _envelope_clear(shadow, row["name"])
     sweep = _shadow_sweep(shadow, row)
+    # Where would the pads stop if the jaw closed from here?  This is a property
+    # of the pose, measured on the shadow, not a threshold on the approach.
+    pinch = predict_pinch(shadow)
     ik_ok = bool(ik.get("ok"))
     return {
         "ok": bool(ik_ok and envelope["accepts_full_band"] and sweep["ok"]),
         "ik_ok": ik_ok,
+        "q": [float(v) for v in np.asarray(ik["q"]).reshape(-1)],
+        "pinch": pinch,
+        "pinch_ok": bool(pinch.get("ok")),
         "target_pos": target,
         "target_rot": rot,
         "thin_xy": thin,
@@ -706,14 +867,18 @@ def _open_pose(shadow, row, bowl_pos, z_up: float, seed, prefer_rot=None) -> dic
         "aperture_band_m": APERTURE_BAND_M,
         "sweep": sweep,
         "rim": row,
+        "yaw_rad": round(float(yaw_rad), 6),
         "target_rot_choice": choice,
     }
 
 
 def _clear_row(shadow, row, bowl_pos, seed, prefer_rot=None,
-               allow_lift: bool = True) -> dict | None:
-    """Nominal height, then one cheese-only lift. No live qpos write."""
-    trial = _open_pose(shadow, row, bowl_pos, LOADED_Z_UP_M, seed, prefer_rot=prefer_rot)
+               allow_lift: bool = True, z_up: float | None = None,
+               yaw_rad: float = 0.0) -> dict | None:
+    """One height (nominal by default), then one cheese-only lift."""
+    height = LOADED_Z_UP_M if z_up is None else float(z_up)
+    trial = _open_pose(shadow, row, bowl_pos, height, seed, prefer_rot=prefer_rot,
+                       yaw_rad=yaw_rad)
     if trial is None or trial["ok"] or not allow_lift:
         return trial
     deficit = float(trial.get("cheese_deficit_m") or 0.0)
@@ -723,10 +888,10 @@ def _clear_row(shadow, row, bowl_pos, seed, prefer_rot=None,
         for item in (trial.get("penetrations") or []))
     if cheese_only and 0.0 < deficit <= CHEESE_LIFT_MAX_M:
         lifted = _open_pose(
-            shadow, row, bowl_pos, LOADED_Z_UP_M + deficit + CHEESE_LIFT_MARGIN_M, seed,
-            prefer_rot=prefer_rot)
+            shadow, row, bowl_pos, height + deficit + CHEESE_LIFT_MARGIN_M, seed,
+            prefer_rot=prefer_rot, yaw_rad=yaw_rad)
         if lifted is not None:
-            lifted["nominal_z_up_m"] = LOADED_Z_UP_M
+            lifted["nominal_z_up_m"] = height
             lifted["cheese_penetration_m"] = round(deficit, 5)
             lifted["lift_m"] = round(float(deficit + CHEESE_LIFT_MARGIN_M), 5)
             return lifted
@@ -734,7 +899,8 @@ def _clear_row(shadow, row, bowl_pos, seed, prefer_rot=None,
 
 
 def _clearance_target(env, row, bowl_pos, prefer_rot=None,
-                      allow_lift: bool = True) -> dict | None:
+                      allow_lift: bool = True, z_up: float | None = None,
+                      yaw_rad: float = 0.0) -> dict | None:
     """IK the open hand on the shadow model. Live qpos is not written."""
     from .motion import ShadowModel
     if _jaw_frame(row, bowl_pos, prefer_rot=prefer_rot) is None:
@@ -742,7 +908,7 @@ def _clearance_target(env, row, bowl_pos, prefer_rot=None,
     shadow = ShadowModel(env.sim.model)
     shadow.sync(env.sim.data)
     return _clear_row(shadow, row, bowl_pos, shadow.get_arm(), prefer_rot=prefer_rot,
-                      allow_lift=allow_lift)
+                      allow_lift=allow_lift, z_up=z_up, yaw_rad=yaw_rad)
 
 
 def _candidate_record(row, trial) -> dict:
@@ -783,6 +949,8 @@ def _candidate_record(row, trial) -> dict:
         "lift_m": None if trial is None else trial.get("lift_m"),
         "sweep": sweep,
         "pos": _r(row["pos"]),
+        "pinch": None if trial is None else trial.get("pinch"),
+        "pinch_ok": None if trial is None else trial.get("pinch_ok"),
         "target_rot_choice": None if trial is None else trial.get("target_rot_choice"),
     }
 
@@ -805,6 +973,10 @@ def public_plan(plan: dict) -> dict:
         "cheese_penetration_m": plan.get("cheese_penetration_m"),
         "selection": plan.get("selection"),
         "selection_basis": plan.get("selection_basis"),
+        "pinch_predicted_ok": plan.get("pinch_predicted_ok"),
+        "pinch_fallback": plan.get("pinch_fallback"),
+        "pinch": plan.get("pinch"),
+        "jaw_yaw_rad": plan.get("jaw_yaw_rad"),
         "nominal_height_rims_clear": plan.get("nominal_height_rims_clear"),
         "min_clearance_m": plan.get("min_clearance_m"),
         "aperture_tol_m": plan.get("aperture_tol_m"),
@@ -839,7 +1011,39 @@ def align_step_budget(error_rad: float, nominal_authority_rad_per_step: float) -
             "floor": ALIGN_STEPS, "cap": ALIGN_MAX_STEPS}
 
 
-def plan_pinch(env) -> dict:
+def _declared_plan(env, ring, bowl, cheese, preferred) -> dict | None:
+    """A pose measured offline, used only if it passes today's own checks.
+
+    The declared pose is a *candidate*, not an override: if the open hand is not
+    clear at that pose, or the closed pads would not bite the seam, the search
+    below runs and says so.
+    """
+    if not isinstance(preferred, dict):
+        return None
+    rim = str(preferred.get("rim") or "")
+    row = next((r for r in ring if r["name"].endswith(rim)), None)
+    if row is None:
+        return None
+    frames = dict(_frame_options(row, bowl))
+    frame = frames.get(str(preferred.get("frame") or "as_framed"))
+    if frame is None:
+        return None
+    z_up = float(preferred.get("z_up_m") or LOADED_Z_UP_M)
+    yaw_rad = float(np.deg2rad(float(preferred.get("yaw_deg") or 0.0)))
+    trial = _clearance_target(env, row, bowl, prefer_rot=frame, allow_lift=False,
+                              z_up=z_up, yaw_rad=yaw_rad)
+    if trial is None:
+        return None
+    rec = _candidate_record(row, trial)
+    rec["stage"] = "declared_probe_pose"
+    rec["yaw_deg"] = float(preferred.get("yaw_deg") or 0.0)
+    if not (trial["ok"] and trial.get("pinch_ok")):
+        return {"rejected": rec, "reason": (
+            "declared_pose_not_clear" if not trial["ok"] else "declared_pose_not_seam_pinch")}
+    return {"chosen": trial, "record": rec}
+
+
+def plan_pinch(env, preferred=None) -> dict:
     """One target from the live pads and the rim box whose wall faces the jaw."""
     tcp, rot = _site(env)
     pads = _pads(env)
@@ -857,6 +1061,14 @@ def plan_pinch(env) -> dict:
         checked = []
         chosen_clear = None
         selection_stage = None
+        declared = _declared_plan(env, ring, bowl, cheese, preferred)
+        if declared is not None and declared.get("chosen"):
+            chosen_clear = declared["chosen"]
+            checked.append(declared["record"])
+            selection_stage = "declared_probe_pose"
+        if declared is not None and declared.get("rejected"):
+            checked.append(dict(declared["rejected"], stage="declared_probe_pose",
+                                declared_reject=declared["reason"]))
         # Stage 1: every rim at the frozen nominal height, no lift.  A rim where
         # the open hand is clear without lifting lets the pads close on the wall.
         # The lifted poses put them on the rim's top edge, where a rim pinch is a
@@ -868,41 +1080,102 @@ def plan_pinch(env) -> dict:
         # nearest the pre-connector wrist can be the one whose palm leans over
         # the cheese.  The connector is given the plan's rotation, so the
         # orientation chosen here is what the align phase gets anyway.
-        deep = []
-        live_err = {}
-        for row in _ring_order(ring, bowl, cheese):
-            frames = _frame_options(row, bowl)
-            if not frames:
-                continue
-            for label, frame_rot in frames:
-                trial = _clearance_target(env, row, bowl, prefer_rot=frame_rot,
-                                          allow_lift=False)
-                if trial is None:
+        if chosen_clear is None:
+            deep = []
+            wall = []
+            seam_clear: dict[str, dict] = {}
+            live_err = {}
+            for row in _ring_order(ring, bowl, cheese):
+                frames = _frame_options(row, bowl)
+                if not frames:
                     continue
-                err = parallel_jaw_error(frame_rot, rot)["grasp_rad"]
-                checked.append({**_candidate_record(row, trial),
-                                "stage": "nominal_height", "frame": label,
-                                "from_live_wrist_rad": round(float(err), 6)})
-                if trial["ok"]:
-                    deep.append(trial)
-                    live_err[id(trial)] = float(err)
-        if deep:
-            cheese_xy = np.asarray(cheese)[:2]
-            chosen_clear = max(deep, key=lambda t: (
-                float(np.linalg.norm(np.asarray(t["rim"]["pos"])[:2] - cheese_xy)),
-                -float(live_err.get(id(t), 0.0)),
-                float(t.get("min_dist_m") or 0.0)))
-            selection_stage = "nominal_height_away_from_cheese"
-        else:
-            # Stage 2: the old behaviour, one measured cheese-only lift per rim.
-            for row in _two_rim_candidates(ring, bowl, cheese):
-                trial = _clearance_target(env, row, bowl, prefer_rot=rot)
-                if trial is None:
-                    continue
-                checked.append({**_candidate_record(row, trial), "stage": "lifted"})
-                if trial["ok"] and chosen_clear is None:
-                    chosen_clear = trial
-            selection_stage = "lifted_two_rims"
+                for label, frame_rot in frames:
+                    err = parallel_jaw_error(frame_rot, rot)["grasp_rad"]
+                    for z_up in HEIGHT_SCAN_ORDER_M:
+                        trial = _clearance_target(env, row, bowl, prefer_rot=frame_rot,
+                                                  allow_lift=False, z_up=z_up)
+                        if trial is None:
+                            continue
+                        checked.append({**_candidate_record(row, trial),
+                                        "stage": "height_scan", "frame": label,
+                                        "from_live_wrist_rad": round(float(err), 6)})
+                        if not trial["ok"]:
+                            continue
+                        seam_clear[row["name"]] = row
+                        live_err[id(trial)] = float(err)
+                        if trial.get("pinch_ok"):
+                            wall.append(trial)
+                        elif abs(float(z_up) - LOADED_Z_UP_M) < 1e-9:
+                            deep.append(trial)
+            if wall:
+                # Both pads land on different rim plates, with a real face between
+                # them and the lower pad well below the plate's top edge.  Prefer the
+                # most centred span, then the rim farthest from the cheese.
+                span_mid = 0.5 * (PINCH_SPAN_BAND_M[0] + PINCH_SPAN_BAND_M[1])
+                cheese_xy = np.asarray(cheese)[:2]
+
+                def _score(t: dict):
+                    span = float((t.get("pinch") or {}).get("span_m") or 0.0)
+                    return (abs(span - span_mid),
+                            -float(np.linalg.norm(np.asarray(t["rim"]["pos"])[:2] - cheese_xy)),
+                            -float(live_err.get(id(t), 0.0)),
+                            float(t.get("min_dist_m") or 0.0))
+
+                chosen_clear = min(wall, key=_score)
+                selection_stage = "wall_pinch_away_from_cheese"
+            elif deep or seam_clear:
+                # No radial frame gives a seam pinch.  Turn the jaw about the tool
+                # axis and ask again: same measured test, different standing place.
+                for row in list(seam_clear.values()):
+                    frames = _frame_options(row, bowl)
+                    if not frames:
+                        continue
+                    for label, frame_rot in frames:
+                        err = parallel_jaw_error(frame_rot, rot)["grasp_rad"]
+                        for deg in SEAM_YAW_DEG:
+                            for z_up in SEAM_HEIGHT_M:
+                                trial = _clearance_target(
+                                    env, row, bowl, prefer_rot=frame_rot, allow_lift=False,
+                                    z_up=z_up, yaw_rad=float(np.deg2rad(deg)))
+                                if trial is None or not trial["ok"]:
+                                    continue
+                                live_err[id(trial)] = float(err)
+                                if trial.get("pinch_ok"):
+                                    wall.append(trial)
+                                    checked.append({**_candidate_record(row, trial),
+                                                    "stage": "seam_yaw_scan", "frame": label,
+                                                    "yaw_deg": deg,
+                                                    "from_live_wrist_rad": round(float(err), 6)})
+                if wall:
+                    span_mid = 0.5 * (PINCH_SPAN_BAND_M[0] + PINCH_SPAN_BAND_M[1])
+                    cheese_xy = np.asarray(cheese)[:2]
+
+                    def _score2(t: dict):
+                        span = float((t.get("pinch") or {}).get("span_m") or 0.0)
+                        return (abs(span - span_mid),
+                                abs(float(t.get("yaw_rad") or 0.0)),
+                                -float(np.linalg.norm(np.asarray(t["rim"]["pos"])[:2] - cheese_xy)),
+                                -float(t.get("min_dist_m") or 0.0))
+
+                    chosen_clear = min(wall, key=_score2)
+                    selection_stage = "seam_pinch_yaw_scan"
+                elif deep:
+                    cheese_xy = np.asarray(cheese)[:2]
+                    chosen_clear = max(deep, key=lambda t: (
+                        float(np.linalg.norm(np.asarray(t["rim"]["pos"])[:2] - cheese_xy)),
+                        -float(live_err.get(id(t), 0.0)),
+                        float(t.get("min_dist_m") or 0.0)))
+                    selection_stage = "nominal_height_away_from_cheese"
+            else:
+                # Stage 2: the old behaviour, one measured cheese-only lift per rim.
+                for row in _two_rim_candidates(ring, bowl, cheese):
+                    trial = _clearance_target(env, row, bowl, prefer_rot=rot)
+                    if trial is None:
+                        continue
+                    checked.append({**_candidate_record(row, trial), "stage": "lifted"})
+                    if trial["ok"] and chosen_clear is None:
+                        chosen_clear = trial
+                selection_stage = "lifted_two_rims"
         if chosen_clear is None:
             return {"available": False, "reason": "open_hand_not_clear",
                     "candidates": checked, "class": "A",
@@ -937,8 +1210,15 @@ def plan_pinch(env) -> dict:
             "clearance_lift_m": chosen_clear.get("lift_m"),
             "cheese_penetration_m": chosen_clear.get("cheese_penetration_m"),
             "selection": selection_stage or "full_hand_clearance_two_rims",
-            "selection_basis": ("nominal height first, then the rim farthest from the "
-                                "cheese; a measured cheese-only lift is the fallback"),
+            "selection_basis": (
+                "open-hand clearance first, then where the closed pads would land: "
+                "two different rim plates with a 5-12 mm face between them and the "
+                "lower pad at least 2.5 mm below the plate's top edge; a measured "
+                "cheese-only lift is the fallback"),
+            "pinch_predicted_ok": bool(chosen_clear.get("pinch_ok")),
+            "pinch_fallback": bool(selection_stage == "nominal_height_away_from_cheese"),
+            "pinch": chosen_clear.get("pinch"),
+            "jaw_yaw_rad": chosen_clear.get("yaw_rad"),
             "nominal_height_rims_clear": [t["rim"]["name"] for t in deep],
             "hand_shape": "measured_finger_qpos",
             "tolerances": {
@@ -1315,7 +1595,10 @@ def execute_pinch(env, *, require_cheese: bool, rest_z: float,
     bowl0 = goals.body_pos(env, "akita_black_bowl_1")
     bowl0_pose = _body_pose(env, "akita_black_bowl_1")
     established = _establish_aperture(env) if require_cheese else None
-    plan = plan_pinch(env) if established is None or established.get("confirmed") else {
+    # The plan may declare the stage-2 grasp pose that an offline carry probe
+    # measured; it is re-checked against today's clearance and pinch tests.
+    preferred = getattr(env, "declared_grasp", None)
+    plan = plan_pinch(env, preferred=preferred) if established is None or established.get("confirmed") else {
         "available": False, "reason": "aperture_not_confirmed", "candidates": []}
     plan_view = public_plan(plan)
     out: dict[str, Any] = {

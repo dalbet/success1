@@ -1597,6 +1597,9 @@ class Chain:
                                sim_action_count=count)
 
         sim_before = int(getattr(self.env, "sim_action_count", 0))
+        # A stage-2 pose measured by the offline carry probe is handed to the
+        # skill, which re-checks it before using it.
+        self.env.declared_grasp = (self.plan or {}).get("bowl_grasp")
         result = geo_mod.grasp_bowl(
             self.env, self.reaching, require_cheese=require_cheese,
             rest_z=0.0 if rest_z is None else rest_z, on_phase=_save_phase)
