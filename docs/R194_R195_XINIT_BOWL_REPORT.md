@@ -77,12 +77,30 @@ final vertical_error 0.118311 m → control_short_of_frozen_tolerance
 ```
 
 对齐相位也异常：`align_plan.command = half_turn`、`servo_reason = max_steps`，
-用满 100 步（init1 只用 31 步）。这与 r194 init1 的 0.5 mm 稳态滞后不是一回事：
-这里是命令远大于实际位移，下降前的手腕配置与 init1 不同。
+用满 100 步（init1 只用 31 步）。
+
+根因已在离线复现（`f6896e9`）：`motion_trace` 里命令是“大／近零交替”
+（`-0.39, -0.003, -0.394, ...`），因为 `servo_toward` 把 `part.goal_pos` 读回来当参考，
+而 robosuite 的 OSC 在默认 `achieved` 模式下按 `goal = 当前位姿 + delta` 重建目标：
+
+```
+d_n = desired_n - goal_{n-1} = desired_n - (pos_{n-1} + d_{n-1})
+```
+
+臂跟得上时两种写法等价；臂跟不上时它把上一步的命令又减了一次，命令自我抵消、臂几乎不动。
+修法按控制器自己的口径取参考，由 `controller.goal_reference = "achieved"` 启用，
+默认仍为 `"stored"`（老 plan 一字不变）。离线用例
+`runs_lilo/r195/offline/test_servo_goal_bridge.py`：旧参考在 0.3 mm/步的慢臂上 8 步判停、
+位移 0.0 mm；新参考 51 步到位（3.7 mm 残差）。
 
 ## 下一步（未执行，需新批次）
 
-1. 抓碗下降不动：先离线复现（`started_robot` 的 qpos + 记录的碗/奶酪位姿），
-   查下降前的关节余量、指垫接触与控制器 goal，再决定改哪一处；不花额度。
+1. **抓碗下降不动已定位（`f6896e9`）**：`servo_toward` 把控制器读回来的
+   `part.goal_pos` 当参考，而 robosuite 的 OSC 在默认 `achieved` 模式下
+   `goal = 当前位姿 + delta`，于是命令自我抵消：命令 19 mm/步、实测 0.05 mm/步、
+   离目标 118 mm，最后被 stall 判停。现在参考按控制器自己的口径取，
+   由 `plan["controller"]["goal_reference"] = "achieved"` 启用，默认 `"stored"`，
+   老 plan 行为不变。离线用例 `runs_lilo/r195/offline/test_servo_goal_bridge.py` 复现旧行为、
+   验证新行为。**尚未在真实环境验证**，需要一条链。
 2. 抬升段候选唯一：给 upright 段加同 yaw 等价的候选朝向（判定不变），
    首个 `terminal_ok` 的 IK 即用。属于 planner 搜索放宽，需要单独授权。
