@@ -845,23 +845,36 @@ def execute_loaded_carry(env, *, reaching, prior_atom: dict | None,
             return out
 
     support = release_allowed(env)
+
+    def _native_flags(reading: dict) -> dict:
+        """The native support flags, whether wrapped by grasp_confirm or raw."""
+        detail = reading.get("support") or reading
+        return detail.get("native_on") or detail
+
     if not support["allowed"]:
-        detail = support.get("support") or {}
+        native = _native_flags(support)
         # The descend path stops a *declared clearance* above the burner, while
         # the native support reading needs the bowl to be touching it.  Those two
-        # rules deadlock: r196/init1f placed the bowl within 1.8 mm in xy, with
-        # height_ok/xy_ok/under all true, and was refused with
-        # ``release_refused_no_support`` only because parent_contact was false.
-        # The way out is the declared small-step entry used for the grasp: close
-        # the last millimetres in guarded increments and stop at the first
-        # reading that says the bowl is supported.  Contact can only be detected
-        # after it happens; it is never claimed beforehand, and qpos is never
-        # written to undo it.
-        ready = (bool(detail.get("height_ok")) and bool(detail.get("xy_ok"))
-                 and bool(detail.get("under")) and detail.get("parent_contact") is False)
-        if ready:
-            press = {"enabled": True, "why": "descend stops above the burner; "
-                                             "the support reading needs contact",
+        # rules deadlock: r196/init1f placed the bowl within 1.8 mm in xy with
+        # height_ok/xy_ok/under all true and was refused only because
+        # parent_contact was false.  The way out is the declared small-step
+        # entry used for the grasp: close the last millimetres in guarded
+        # increments and stop at the first reading that says the bowl is
+        # supported.  Contact can only be detected after it happens; it is never
+        # claimed beforehand and qpos is never written to undo it.
+        ready = (bool(native.get("height_ok")) and bool(native.get("xy_ok"))
+                 and bool(native.get("under"))
+                 and native.get("parent_contact") is False)
+        if not ready:
+            out["press_onto_support"] = {
+                "enabled": False, "why": "not_cleanly_above_the_burner",
+                "height_ok": native.get("height_ok"), "xy_ok": native.get("xy_ok"),
+                "under": native.get("under"),
+                "parent_contact": native.get("parent_contact")}
+        else:
+            press = {"enabled": True,
+                     "why": "descend stops above the burner; the support reading "
+                            "needs contact",
                      "step_m": float(cfg["press_step_m"]),
                      "rounds_allowed": int(cfg["press_rounds"]), "rounds": []}
             bowl_start = goals.body_pos(env, "akita_black_bowl_1")
@@ -879,7 +892,7 @@ def execute_loaded_carry(env, *, reaching, prior_atom: dict | None,
                 taken = int(run.get("steps") or 0)
                 out["steps"] += taken
                 support = release_allowed(env)
-                detail = support.get("support") or {}
+                native = _native_flags(support)
                 bowl_now = goals.body_pos(env, "akita_black_bowl_1")
                 moved = (None if bowl_start is None or bowl_now is None else
                          float(np.linalg.norm(np.asarray(bowl_now[:2])
@@ -888,7 +901,7 @@ def execute_loaded_carry(env, *, reaching, prior_atom: dict | None,
                     "steps": taken, "servo_ok": bool(run.get("ok")),
                     "servo_reason": run.get("reason"),
                     "tcp_z": round(float(pos[2]), 5),
-                    "parent_contact": detail.get("parent_contact"),
+                    "parent_contact": native.get("parent_contact"),
                     "passed": bool(support.get("allowed")),
                     "bowl_xy_moved_m": None if moved is None else round(moved, 5)})
                 if support.get("allowed"):
@@ -911,13 +924,6 @@ def execute_loaded_carry(env, *, reaching, prior_atom: dict | None,
                     press["descent_m"] = round(float(pos[2]) - after_z, 6)
                     break
             out["press_onto_support"] = press
-        else:
-            out["press_onto_support"] = {"enabled": False,
-                                         "why": "not_cleanly_above_the_burner",
-                                         "height_ok": detail.get("height_ok"),
-                                         "xy_ok": detail.get("xy_ok"),
-                                         "under": detail.get("under"),
-                                         "parent_contact": detail.get("parent_contact")}
     out["support_at_place"] = {k: support[k] for k in support if k != "support"}
     out["support_detail"] = support.get("support")
     if not support["allowed"]:
