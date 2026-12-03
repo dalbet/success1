@@ -42,6 +42,15 @@ CARRY_LIMITS = {
     "tcp_tol_m": 0.012,
     "rot_tol_rad": 0.12,
     "terminal_zone_m": 0.05,
+    # Bounded settle onto the support before releasing: the descend path stops a
+    # declared clearance above the burner and the native support reading needs
+    # contact, so the last millimetres are closed in guarded increments.
+    "press_step_m": 0.0015,
+    "press_rounds": 12,
+    "press_step_steps": 3,
+    "press_pos_tol_m": 0.0008,
+    "press_bowl_xy_tol_m": 0.003,
+    "press_min_descent_m": 0.0003,
     "note": ("candidate limits for this hybrid round only; they are not a "
              "verified loaded-transport envelope"),
 }
@@ -525,6 +534,8 @@ def execute_loaded_carry(env, *, reaching, prior_atom: dict | None,
             "max_bowl_speed_m_s", "max_bowl_angvel_rad_s",
             "hover_above_site_m", "upright_lift_m",
             "descend_clearance_m", "execute_max_steps", "release_hold_steps",
+            "press_step_m", "press_rounds", "press_step_steps",
+            "press_pos_tol_m", "press_bowl_xy_tol_m", "press_min_descent_m",
             "close_gripper", "open_gripper", "planner_time_limit_s",
             "planner_max_nodes", "corridor_clearance_m", "tcp_tol_m",
             "rot_tol_rad", "terminal_zone_m")})
@@ -834,6 +845,79 @@ def execute_loaded_carry(env, *, reaching, prior_atom: dict | None,
             return out
 
     support = release_allowed(env)
+    if not support["allowed"]:
+        detail = support.get("support") or {}
+        # The descend path stops a *declared clearance* above the burner, while
+        # the native support reading needs the bowl to be touching it.  Those two
+        # rules deadlock: r196/init1f placed the bowl within 1.8 mm in xy, with
+        # height_ok/xy_ok/under all true, and was refused with
+        # ``release_refused_no_support`` only because parent_contact was false.
+        # The way out is the declared small-step entry used for the grasp: close
+        # the last millimetres in guarded increments and stop at the first
+        # reading that says the bowl is supported.  Contact can only be detected
+        # after it happens; it is never claimed beforehand, and qpos is never
+        # written to undo it.
+        ready = (bool(detail.get("height_ok")) and bool(detail.get("xy_ok"))
+                 and bool(detail.get("under")) and detail.get("parent_contact") is False)
+        if ready:
+            press = {"enabled": True, "why": "descend stops above the burner; "
+                                             "the support reading needs contact",
+                     "step_m": float(cfg["press_step_m"]),
+                     "rounds_allowed": int(cfg["press_rounds"]), "rounds": []}
+            bowl_start = goals.body_pos(env, "akita_black_bowl_1")
+            while (out["steps"] < int(cfg["execute_max_steps"])
+                   and len(press["rounds"]) < int(cfg["press_rounds"])):
+                pos, rot = env.tcp_pose()
+                pos = np.asarray(pos, dtype=np.float64).reshape(3)
+                target = pos - np.array([0.0, 0.0, float(cfg["press_step_m"])])
+                run = motion_mod.servo_toward(
+                    env, target, rot, gripper=float(cfg["close_gripper"]),
+                    max_steps=int(cfg["press_step_steps"]),
+                    pos_tol_m=float(cfg["press_pos_tol_m"]),
+                    rot_tol_rad=float(cfg["rot_tol_rad"]),
+                    log=log, abort_fn=abort)
+                taken = int(run.get("steps") or 0)
+                out["steps"] += taken
+                support = release_allowed(env)
+                detail = support.get("support") or {}
+                bowl_now = goals.body_pos(env, "akita_black_bowl_1")
+                moved = (None if bowl_start is None or bowl_now is None else
+                         float(np.linalg.norm(np.asarray(bowl_now[:2])
+                                              - np.asarray(bowl_start[:2]))))
+                press["rounds"].append({
+                    "steps": taken, "servo_ok": bool(run.get("ok")),
+                    "servo_reason": run.get("reason"),
+                    "tcp_z": round(float(pos[2]), 5),
+                    "parent_contact": detail.get("parent_contact"),
+                    "passed": bool(support.get("allowed")),
+                    "bowl_xy_moved_m": None if moved is None else round(moved, 5)})
+                if support.get("allowed"):
+                    break
+                if run.get("aborted"):
+                    press["aborted"] = run.get("reason")
+                    break
+                if moved is not None and moved > float(cfg["press_bowl_xy_tol_m"]):
+                    press["aborted"] = "press_pushed_bowl"
+                    break
+                if taken == 0:
+                    press["aborted"] = "press_no_motion"
+                    break
+                # If the arm stops descending while the support reading still
+                # says "no contact", something is blocking it: stop pressing
+                # instead of pushing the bowl into the burner.
+                after_z = float(np.asarray(env.tcp_pose()[0]).reshape(3)[2])
+                if (float(pos[2]) - after_z) < float(cfg["press_min_descent_m"]):
+                    press["aborted"] = "press_no_descent"
+                    press["descent_m"] = round(float(pos[2]) - after_z, 6)
+                    break
+            out["press_onto_support"] = press
+        else:
+            out["press_onto_support"] = {"enabled": False,
+                                         "why": "not_cleanly_above_the_burner",
+                                         "height_ok": detail.get("height_ok"),
+                                         "xy_ok": detail.get("xy_ok"),
+                                         "under": detail.get("under"),
+                                         "parent_contact": detail.get("parent_contact")}
     out["support_at_place"] = {k: support[k] for k in support if k != "support"}
     out["support_detail"] = support.get("support")
     if not support["allowed"]:
