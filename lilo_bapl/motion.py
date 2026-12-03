@@ -1384,6 +1384,15 @@ def servo_toward(env, target_pos, target_rot, *, gripper: float, max_steps: int 
                "eef_after": tcp_trace[-1],
                "step_delta_m": round(float(np.linalg.norm(
                    np.asarray(tcp_trace[-1]) - np.asarray(pos))), 6)}
+        # Joint state at the end of the step.  The geometric-skill rows used to
+        # record only the TCP and the action, so a stall could not be replayed
+        # or attributed afterwards; both are read-only measurements.
+        for key, getter in (("q", "arm_qpos"), ("qvel", "arm_qvel")):
+            try:
+                row[key] = [round(float(v), 6) for v in np.asarray(
+                    getattr(env, getter)()).reshape(-1)]
+            except Exception:  # noqa: BLE001 - recording must never fail a run
+                pass
         if log is not None:
             log(row)
         if abort_fn is not None:

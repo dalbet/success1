@@ -130,7 +130,14 @@ DESCEND_MICRO_TOL_M = 0.0005
 # Ten millimetres is the zone the pinch plan itself treats as the grasp: the
 # pads straddle the rim there, and the linear entry this fallback replaces has
 # no corridor check at all - it is guarded by the same contact probe.
-TERMINAL_ZONE_LADDER_M = 0.010
+# Declared trigger and legs of the stall detour.  The trigger is "the straight
+# entry descended less than this and stopped without contact"; the legs are
+# lift, shift away from the nearest body, descend beside the column, return
+# under the rim plane, final millimetres.  Caps are per leg and total.
+DETOUR_TRIGGER_DESCENT_M = 0.002
+DETOUR_LIFT_M = 0.020
+DETOUR_SHIFT_M = 0.025
+DETOUR_APPROACH_GAP_M = 0.008
 # r193/init1 steps 34-39 measured the *lateral* brush that tipped the bowl: the
 # pad's inner face pressed into g30/g31 by 0.05-0.16 mm, and every contact point
 # stayed 1-4 mm BELOW the plate top (0.9495 -> 0.9468 against a 0.950531 top),
@@ -347,7 +354,13 @@ def _robot_contacts(env) -> list[dict]:
         else:
             continue
         if not any(tok in other_b or tok in other_g for tok in (
-            "akita_black_bowl", "cream_cheese", "table", "flat_stove")):
+                "akita_black_bowl", "cream_cheese", "table", "flat_stove",
+                # The plate and the bottle stand next to the bowl and the pads
+                # hang below the TCP; leaving them out made "no contacts" also
+                # mean "nothing next to this gripper", which is not the same
+                # claim (C_6to1to7_r196_init2 stalled with this field empty and
+                # the plate 78 mm away in x).
+                "plate_1", "wine_bottle")):
             continue
         force = "unknown"
         try:
@@ -1953,31 +1966,30 @@ def _descend_to_target(env, target, rot, *, record, abort_if_drift, gripper_fn,
     final = np.asarray(env.tcp_pose()[0], dtype=np.float64).reshape(3)
     vertical = float(final[2] - target[2])
     in_band = abs(vertical) <= TOL_VERTICAL_M
-    # A straight TCP line is only one way to reach a pose.  r196/init2 held a
-    # 20 mm goal for 32 steps with a -0.394 command and moved 0.1 mm, while the
-    # same pose is reachable from the same posture (0.3 mm IK) and its 5 mm IK
-    # ladder is clear: the arm was crawling, not blocked.  When the entry ends
-    # short without a contact stop, continue the *same* target as a joint path
-    # built from that ladder, checked in the corridor and guarded per step by
-    # the same drift and contact probes.  Arrival, tolerances and the contact
-    # stop are unchanged; only the kinematic route differs.
-    joint_ladder = None
+    # How much the straight entry actually descended.  This is the declared
+    # trigger for the detour: if the column itself works, the entry arrives and
+    # none of this runs; if it descended almost nothing while commanding a full
+    # goal (r196/init2: 0.05 mm in 8 steps of -0.394), the column is the problem
+    # and a different TCP route is the only thing left to try.
+    entry_descent_m = float(tcp0[2] - final[2])
+    detour = None
     if (reason not in ("descend_finger_bowl_contact", "bowl_pushed", "target_geom_drift",
                        "aperture_drift", "aperture_unreadable",
                        "aperture_target_overwritten", "bowl_translated_by_contact",
                        "bowl_rotated_by_contact", "bowl_rotated_without_measured_contact",
                        "rim_reference_moved_bowl_static")
             and not in_band and not contact):
-        joint_ladder = _descend_joint_ladder(
+        detour = _descend_detour(
             env, target, rot, probe=probe, abort_if_drift=abort_if_drift,
             gripper_fn=gripper_fn, record=record,
-            max_steps=max(int(DESCEND_STEPS) - int(steps), 1))
-        steps += int(joint_ladder.get("steps") or 0)
-        if joint_ladder.get("contact"):
-            contact = joint_ladder["contact"]
+            max_steps=max(int(DESCEND_STEPS) - int(steps), 1),
+            entry_descent_m=float(entry_descent_m))
+        steps += int(detour.get("steps") or 0)
+        if detour.get("contact"):
+            contact = detour["contact"]
             reason = "descend_finger_bowl_contact"
-        elif joint_ladder.get("aborted"):
-            reason = joint_ladder["aborted"]
+        elif detour.get("aborted"):
+            reason = detour["aborted"]
         final = np.asarray(env.tcp_pose()[0], dtype=np.float64).reshape(3)
         vertical = float(final[2] - target[2])
         in_band = abs(vertical) <= TOL_VERTICAL_M
@@ -2001,117 +2013,165 @@ def _descend_to_target(env, target, rot, *, record, abort_if_drift, gripper_fn,
         "scheme": "coarse_then_micro",
         "coarse_gap_m": DESCEND_COARSE_GAP_M,
         "micro_step_m": DESCEND_MICRO_STEP_M,
-        "joint_ladder": joint_ladder,
+        "detour": detour,
     }
 
 
-def _descend_joint_ladder(env, target, rot, *, probe, abort_if_drift, gripper_fn,
-                          record, max_steps: int) -> dict:
-    """Continue the entry to ``target`` along a joint path built from IK steps.
+def _descend_detour(env, target, rot, *, probe, abort_if_drift, gripper_fn,
+                    record, max_steps: int, entry_descent_m: float) -> dict:
+    """Bounded route change for an entry whose straight column does not move.
 
-    The path is the same straight line in TCP space, sampled every 5 mm and
-    continued by damped IK from the previous node, so the line is the one the
-    linear entry was already following.  It is checked for corridor clearance
-    with the free-space policy (the final pose is a grasp, so the pads are
-    allowed to touch the object there; the per-step contact probe still stops
-    the motion the moment the fingers touch the bowl).  Execution uses the same
-    ``execute_joint_path`` the carry uses, at the frozen arrival band.
+    Why a route change and not a joint-space one
+    --------------------------------------------
+    This env exposes a 6-D pose delta plus one gripper command.  There is no
+    joint command, so *any* planned joint path can only be executed as its FK
+    image through the same OSC.  C_6to1to7_r196_init2 is the measurement that
+    says so: the straight entry held its 20 mm goal (``action_z = -0.394``,
+    ``controller_goal`` 19.7 mm below the TCP) and the TCP moved 0.05 mm, while
+    the same phase's ``align`` achieved 0.0107 rad/step - the arm tracks
+    sideways and in rotation and does not descend at that column.  Re-planning
+    IK nodes on the *same vertical line* therefore commands the same TCP
+    positions again; that is not a new attempt, it is the same one.
+
+    What this does instead: it moves the TCP *off* that column, descends
+    beside it, and comes back under the rim plane.  Every leg is a TCP target
+    through the same controller, with the same 20 mm lookahead, the same open
+    pads, the same arrival band, the same drift monitors and the same per-step
+    finger-bowl contact probe.  Legs, order, step caps and the trigger are
+    fixed before the run and reported per leg, so "the detour ran and changed
+    the motion" is a measurement, not a claim.
+
+    Declared trigger (caller-side, see ``_descend_to_target``): the linear
+    entry ended without contact and without arrival, and it descended less
+    than ``DETOUR_TRIGGER_DESCENT_M`` in total.  One attempt per stage.
     """
-    from .motion import _rotvec_from_matrix, densify, execute_joint_path, solve_ik
-    shadow = env.shadow()
-    q_now = np.asarray(shadow.get_arm(), dtype=np.float64).reshape(7)
-    tcp_now = np.asarray(env.tcp_pose()[0], dtype=np.float64).reshape(3)
     target = np.asarray(target, dtype=np.float64).reshape(3)
     rot = np.asarray(rot, dtype=np.float64).reshape(3, 3)
-    out: dict = {"ok": False, "steps": 0, "nodes": 0, "reason": None,
-                 "contact": None, "aborted": None, "scheme": "joint_ladder"}
-    if float(tcp_now[2] - target[2]) <= TOL_VERTICAL_M:
-        out["reason"] = "already_in_band"
-        return out
-    step = 0.005
-    zs: list[float] = []
-    z = float(tcp_now[2]) - step
-    while z > float(target[2]) + 1e-6:
-        zs.append(z)
-        z -= step
-    zs.append(float(target[2]))
-    nodes = [q_now]
-    for z in zs:
-        pos = np.array([target[0], target[1], z], dtype=np.float64)
-        shadow.set_arm(nodes[-1])
-        shadow.forward()
-        res = solve_ik(shadow, pos, rot, nodes[-1], max_iter=200)
-        if not res.get("ok") or float(res.get("pos_error_m") or 9.0) > 0.003:
-            shadow.set_arm(q_now)
-            shadow.forward()
-            out["reason"] = "ladder_ik_failed"
-            out["failed_z"] = round(float(z), 6)
-            out["ik"] = {k: res.get(k) for k in ("ok", "pos_error_m", "rot_error_rad")}
-            return out
-        nodes.append(np.asarray(res["q"], dtype=np.float64).reshape(7))
-    shadow.set_arm(q_now)
-    shadow.forward()
-    out["nodes"] = len(nodes)
-    collision = env.collision_model(grasp_body="akita_black_bowl_1_main", clearance=0.002)
-    dense: list[np.ndarray] = []
-    for a, b in zip(nodes[:-1], nodes[1:]):
-        piece = densify(a, b)
-        dense.extend(piece if not dense else piece[1:])
-    # The transit is checked in the corridor; only the declared terminal zone
-    # (the last few millimetres onto the grasp pose) is left to the per-step
-    # contact probe, exactly as ``plan_to_pose`` leaves its terminal zone to the
-    # contact policy.  The start node is waived because it is the posture a
-    # preceding geometric move left behind - the same waiver the carry uses.
-    tail_n = 2 if len(dense) > 3 else 0
-    transit = dense[:len(dense) - tail_n] if tail_n else dense
-    tail_len = (float(np.linalg.norm(np.asarray(dense[-1]) - np.asarray(dense[-tail_n - 1])))
-                if tail_n else 0.0)
-    # ... but the zone has to stay a zone: an unresolved centimetre is not a
-    # grasp pose, it is a corridor that stretches into the object.
-    tcp_tail = []
-    for q in dense[-tail_n - 1:] if tail_n else dense[-1:]:
-        shadow.set_arm(q)
-        shadow.forward()
-        tcp_tail.append(np.asarray(env.tcp_pose()[0], dtype=np.float64).reshape(3))
-    shadow.set_arm(q_now)
-    shadow.forward()
-    tail_span = (float(np.linalg.norm(tcp_tail[-1] - tcp_tail[0])) if len(tcp_tail) > 1 else 0.0)
-    check = collision.check_path(transit, policy=None, start_waived=True)
-    out["corridor"] = {"ok": bool(check.get("ok")),
-                       "min_clearance_m": check.get("min_clearance_m"),
-                       "first_bad_index": check.get("first_bad_index"),
-                       "n_points": len(transit),
-                       "start_waived": True,
-                       "terminal_zone_points": tail_n,
-                       "terminal_zone_tcp_m": round(tail_span, 6),
-                       "terminal_zone_limit_m": float(TERMINAL_ZONE_LADDER_M)}
-    if not check.get("ok"):
-        out["reason"] = "ladder_corridor_refused"
-        return out
-    if tail_span > float(TERMINAL_ZONE_LADDER_M):
-        out["reason"] = "ladder_terminal_zone_too_long"
+    out: dict = {"ok": False, "steps": 0, "reason": None, "contact": None,
+                 "aborted": None, "scheme": "detour_lift_shift_descend_return",
+                 "trigger": {"entry_descent_m": round(float(entry_descent_m), 6),
+                             "limit_m": float(DETOUR_TRIGGER_DESCENT_M)},
+                 "legs": []}
+    if float(entry_descent_m) > float(DETOUR_TRIGGER_DESCENT_M):
+        out["reason"] = "trigger_not_met"
         return out
 
-    def _abort(row):
+    tcp0 = np.asarray(env.tcp_pose()[0], np.float64).reshape(3)
+    # Shift away from whatever stands next to the bowl, in the xy plane.  This
+    # is read from the scene on the step, not tuned per init.
+    shift_dir = _detour_shift_direction(env, target)
+    out["shift_direction"] = [round(float(v), 4) for v in shift_dir]
+    out["shift_m"] = float(DETOUR_SHIFT_M)
+    out["start_tcp"] = _r(tcp0)
+
+    def leg(name, goal, *, step_m: float, cap: int) -> dict:
+        remaining = int(max_steps) - int(out["steps"])
+        if remaining <= 0:
+            return {"leg": name, "reason": "detour_step_budget", "steps": 0}
+        goal = np.asarray(goal, dtype=np.float64).reshape(3)
+        run = servo_toward(
+            env, goal, rot, gripper=0.0, max_steps=min(int(cap), remaining),
+            pos_tol_m=float(step_m) * 0.5, rot_tol_rad=ALIGN_ROT_TOL_RAD,
+            stall_window=STALL_WINDOW, stall_eps_m=STALL_EPS_M,
+            log=record(f"detour_{name}"), abort_fn=_guard,
+            # keep the entry's aperture guard active: the pads must not drift
+            # out of the frozen band while the detour moves the TCP
+            gripper_fn=gripper_fn)
+        out["steps"] += int(run.get("steps") or 0)
+        now = np.asarray(env.tcp_pose()[0], np.float64).reshape(3)
+        row = {"leg": name, "goal": _r(goal), "reached_tcp": _r(now),
+               "reason": run.get("reason"), "steps": run.get("steps"),
+               "residual_m": round(float(np.linalg.norm(now - goal)), 6)}
+        out["legs"].append(row)
+        return row
+
+    def _guard(row):
         why = abort_if_drift(row)
         if why:
             out["aborted"] = why
             return why
         hit = probe(env)
         if hit:
-            out["contact"] = {**hit, "phase": "descend_joint"}
+            out["contact"] = {**hit, "phase": "detour"}
             return "descend_finger_bowl_contact"
         return None
 
-    run = execute_joint_path(
-        env, dense, gripper=0.0, max_steps=int(max_steps),
-        tcp_tol_m=TOL_VERTICAL_M, rot_tol_rad=ALIGN_ROT_TOL_RAD,
-        log=record("descend_joint"), abort_fn=_abort)
-    out["steps"] = int(run.get("steps") or 0)
-    out["execute"] = {k: run.get(k) for k in ("ok", "reason")}
-    out["final_tcp"] = _r(np.asarray(env.tcp_pose()[0], dtype=np.float64).reshape(3))
-    out["ok"] = bool(run.get("ok")) and not out["aborted"]
+    current = tcp0
+    # 1) lift clear of whatever the entry was resting on
+    lifted = current + np.array([0.0, 0.0, float(DETOUR_LIFT_M)])
+    leg("lift", lifted, step_m=0.004, cap=8)
+    if out["aborted"] or out["contact"]:
+        out["reason"] = out["aborted"] or "descend_finger_bowl_contact"
+        return out
+    # 2) shift sideways off the column
+    current = np.asarray(env.tcp_pose()[0], np.float64).reshape(3)
+    shifted = current + shift_dir * float(DETOUR_SHIFT_M)
+    leg("shift", shifted, step_m=0.005, cap=8)
+    if out["aborted"] or out["contact"]:
+        out["reason"] = out["aborted"] or "descend_finger_bowl_contact"
+        return out
+    # 3) descend beside the column, to just above the rim plane
+    current = np.asarray(env.tcp_pose()[0], np.float64).reshape(3)
+    beside = np.array([current[0], current[1],
+                       float(target[2]) + float(DETOUR_APPROACH_GAP_M)])
+    leg("descend", beside, step_m=0.005, cap=60)
+    if out["aborted"] or out["contact"]:
+        out["reason"] = out["aborted"] or "descend_finger_bowl_contact"
+        return out
+    # 4) come back under the rim plane
+    current = np.asarray(env.tcp_pose()[0], np.float64).reshape(3)
+    back = np.array([float(target[0]), float(target[1]), float(current[2])])
+    leg("return", back, step_m=0.004, cap=12)
+    if out["aborted"] or out["contact"]:
+        out["reason"] = out["aborted"] or "descend_finger_bowl_contact"
+        return out
+    # 5) last millimetres onto the grasp pose
+    leg("final", target, step_m=0.002, cap=10)
+    if out["aborted"] or out["contact"]:
+        out["reason"] = out["aborted"] or "descend_finger_bowl_contact"
+        return out
+    now = np.asarray(env.tcp_pose()[0], np.float64).reshape(3)
+    out["final_tcp"] = _r(now)
+    out["final_gap_m"] = round(float(np.linalg.norm(now - target)), 6)
+    out["ok"] = bool(abs(float(now[2] - target[2])) <= TOL_VERTICAL_M)
+    out["reason"] = "detour_complete"
     return out
+
+
+def _detour_shift_direction(env, target) -> np.ndarray:
+    """Unit xy direction whose shifted column has the most room around it.
+
+    Eight compass directions at the declared step length; the score is the
+    smallest xy distance from the shifted point to any object standing on the
+    table (the table itself and the fixed mounts are the support, not
+    obstacles).  Deterministic: ties break on the fixed angle order.  This is
+    read from the scene on the step, so no init gets a hand-picked direction.
+    """
+    target = np.asarray(target, dtype=np.float64).reshape(3)
+    model, data = env.model, env.data
+    raw = getattr(model, "_model", model)
+    obstacles: list[np.ndarray] = []
+    for index in range(int(raw.nbody)):
+        name = raw.body(index).name or ""
+        if (not name or name.startswith(("robot0", "gripper0", "fixed_mount"))
+                or name in ("world", "table")):
+            continue
+        pos = np.asarray(data.xpos[index], dtype=np.float64)
+        if float(pos[2]) < 0.87 or float(pos[2]) > 1.05:
+            continue
+        obstacles.append(pos[:2])
+    angles = np.linspace(0.0, 2.0 * np.pi, 16, endpoint=False)
+    best = None
+    for angle in angles:
+        direction = np.array([float(np.cos(angle)), float(np.sin(angle)), 0.0])
+        point = target[:2] + float(DETOUR_SHIFT_M) * direction[:2]
+        if obstacles:
+            score = min(float(np.linalg.norm(point - o)) for o in obstacles)
+        else:
+            score = float(np.linalg.norm(point - target[:2]))
+        if best is None or score > best[0] + 1e-9:
+            best = (score, direction)
+    return best[1] if best is not None else np.array([1.0, 0.0, 0.0])
 
 
 def execute_pinch(env, *, require_cheese: bool, rest_z: float,

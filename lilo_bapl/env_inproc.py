@@ -756,6 +756,18 @@ class InProcessLiberoEnv:
         return np.asarray([self.data.qpos[int(addrs[j])] for j in self.arm_joint_ids()],
                           dtype=np.float64)
 
+    def arm_qvel(self) -> np.ndarray:
+        """Arm joint velocities, read-only.
+
+        Recorded next to ``q`` so a step that commands motion and does not move
+        can be read off the run: without it the difference between "blocked"
+        and "the controller did not integrate" is not decidable afterwards
+        (C_6to1to7_r196_init2 stalled with no joint state in the trace).
+        """
+        dadrs = np.asarray(self.model.jnt_dofadr)
+        return np.asarray([self.data.qvel[int(dadrs[j])] for j in self.arm_joint_ids()],
+                          dtype=np.float64)
+
     def gripper_qpos(self) -> np.ndarray:
         out = []
         addrs = np.asarray(self.model.jnt_qposadr)

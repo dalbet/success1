@@ -457,6 +457,34 @@ class Chain:
             [s["id"] for s in stages])
         add("plan_declares_atoms", all(s.get("atom") for s in stages),
             [s["id"] for s in stages if not s.get("atom")])
+        # The run is built from ``init_state``, but the plan also names the init
+        # in ``init_list`` and (in r196 v9/v10) at the top level.  Those used to
+        # disagree silently: r196_support_flags_full_init0_v9 declared
+        # ``init_index: 0`` on top while ``init_state.init_index`` still said 1,
+        # so a run labelled "init0" executed init1 and its digest check passed
+        # because it compared init1 with init1.  A disagreement is now blocking.
+        init_decl = self.plan.get("init_state") or {}
+        declared_index = init_decl.get("init_index")
+        declared_digest = (init_decl.get("expected_digests") or {}).get("init_state")
+        mismatched = []
+        if self.plan.get("init_index") not in (None, declared_index):
+            mismatched.append({"where": "plan.init_index",
+                               "value": self.plan.get("init_index"),
+                               "expected": declared_index})
+        for entry in ((self.plan.get("init_list") or {}).get("entries") or []):
+            if entry.get("init_index") not in (None, declared_index):
+                mismatched.append({"where": f"init_list[{entry.get('run_id')}]",
+                                   "value": entry.get("init_index"),
+                                   "expected": declared_index})
+            entry_digest = (entry.get("expected_digests") or {}).get("init_state")
+            if entry_digest and declared_digest and entry_digest != declared_digest:
+                mismatched.append({"where": f"init_list[{entry.get('run_id')}].digest",
+                                   "value": entry_digest[:16],
+                                   "expected": declared_digest[:16]})
+        add("init_declaration_consistent", not mismatched,
+            {"declared_init_index": declared_index,
+             "declared_digest": (declared_digest or "")[:16],
+             "mismatches": mismatched})
         add("reset_budget", getattr(self.env, "reset_count", 0) == 0,
             getattr(self.env, "reset_count", None))
         is_inproc = type(self.env).__module__.endswith("lilo_bapl.env_inproc")
