@@ -124,6 +124,13 @@ DESCEND_COARSE_GAP_M = 0.006
 DESCEND_MICRO_STEP_M = 0.001
 DESCEND_MICRO_STEPS = 8
 DESCEND_MICRO_TOL_M = 0.0005
+# The joint-ladder fallback leaves this much of the final approach to the
+# per-step contact probe (same order as the carry's terminal zone).  A tail
+# longer than this is a corridor reaching into the object, not a grasp zone.
+# Ten millimetres is the zone the pinch plan itself treats as the grasp: the
+# pads straddle the rim there, and the linear entry this fallback replaces has
+# no corridor check at all - it is guarded by the same contact probe.
+TERMINAL_ZONE_LADDER_M = 0.010
 # r193/init1 steps 34-39 measured the *lateral* brush that tipped the bowl: the
 # pad's inner face pressed into g30/g31 by 0.05-0.16 mm, and every contact point
 # stayed 1-4 mm BELOW the plate top (0.9495 -> 0.9468 against a 0.950531 top),
@@ -1946,6 +1953,34 @@ def _descend_to_target(env, target, rot, *, record, abort_if_drift, gripper_fn,
     final = np.asarray(env.tcp_pose()[0], dtype=np.float64).reshape(3)
     vertical = float(final[2] - target[2])
     in_band = abs(vertical) <= TOL_VERTICAL_M
+    # A straight TCP line is only one way to reach a pose.  r196/init2 held a
+    # 20 mm goal for 32 steps with a -0.394 command and moved 0.1 mm, while the
+    # same pose is reachable from the same posture (0.3 mm IK) and its 5 mm IK
+    # ladder is clear: the arm was crawling, not blocked.  When the entry ends
+    # short without a contact stop, continue the *same* target as a joint path
+    # built from that ladder, checked in the corridor and guarded per step by
+    # the same drift and contact probes.  Arrival, tolerances and the contact
+    # stop are unchanged; only the kinematic route differs.
+    joint_ladder = None
+    if (reason not in ("descend_finger_bowl_contact", "bowl_pushed", "target_geom_drift",
+                       "aperture_drift", "aperture_unreadable",
+                       "aperture_target_overwritten", "bowl_translated_by_contact",
+                       "bowl_rotated_by_contact", "bowl_rotated_without_measured_contact",
+                       "rim_reference_moved_bowl_static")
+            and not in_band and not contact):
+        joint_ladder = _descend_joint_ladder(
+            env, target, rot, probe=probe, abort_if_drift=abort_if_drift,
+            gripper_fn=gripper_fn, record=record,
+            max_steps=max(int(DESCEND_STEPS) - int(steps), 1))
+        steps += int(joint_ladder.get("steps") or 0)
+        if joint_ladder.get("contact"):
+            contact = joint_ladder["contact"]
+            reason = "descend_finger_bowl_contact"
+        elif joint_ladder.get("aborted"):
+            reason = joint_ladder["aborted"]
+        final = np.asarray(env.tcp_pose()[0], dtype=np.float64).reshape(3)
+        vertical = float(final[2] - target[2])
+        in_band = abs(vertical) <= TOL_VERTICAL_M
     if reason not in ("descend_finger_bowl_contact", "bowl_pushed", "target_geom_drift",
                       "aperture_drift", "aperture_unreadable",
                       "aperture_target_overwritten", "bowl_translated_by_contact",
@@ -1966,7 +2001,117 @@ def _descend_to_target(env, target, rot, *, record, abort_if_drift, gripper_fn,
         "scheme": "coarse_then_micro",
         "coarse_gap_m": DESCEND_COARSE_GAP_M,
         "micro_step_m": DESCEND_MICRO_STEP_M,
+        "joint_ladder": joint_ladder,
     }
+
+
+def _descend_joint_ladder(env, target, rot, *, probe, abort_if_drift, gripper_fn,
+                          record, max_steps: int) -> dict:
+    """Continue the entry to ``target`` along a joint path built from IK steps.
+
+    The path is the same straight line in TCP space, sampled every 5 mm and
+    continued by damped IK from the previous node, so the line is the one the
+    linear entry was already following.  It is checked for corridor clearance
+    with the free-space policy (the final pose is a grasp, so the pads are
+    allowed to touch the object there; the per-step contact probe still stops
+    the motion the moment the fingers touch the bowl).  Execution uses the same
+    ``execute_joint_path`` the carry uses, at the frozen arrival band.
+    """
+    from .motion import _rotvec_from_matrix, densify, execute_joint_path, solve_ik
+    shadow = env.shadow()
+    q_now = np.asarray(shadow.get_arm(), dtype=np.float64).reshape(7)
+    tcp_now = np.asarray(env.tcp_pose()[0], dtype=np.float64).reshape(3)
+    target = np.asarray(target, dtype=np.float64).reshape(3)
+    rot = np.asarray(rot, dtype=np.float64).reshape(3, 3)
+    out: dict = {"ok": False, "steps": 0, "nodes": 0, "reason": None,
+                 "contact": None, "aborted": None, "scheme": "joint_ladder"}
+    if float(tcp_now[2] - target[2]) <= TOL_VERTICAL_M:
+        out["reason"] = "already_in_band"
+        return out
+    step = 0.005
+    zs: list[float] = []
+    z = float(tcp_now[2]) - step
+    while z > float(target[2]) + 1e-6:
+        zs.append(z)
+        z -= step
+    zs.append(float(target[2]))
+    nodes = [q_now]
+    for z in zs:
+        pos = np.array([target[0], target[1], z], dtype=np.float64)
+        shadow.set_arm(nodes[-1])
+        shadow.forward()
+        res = solve_ik(shadow, pos, rot, nodes[-1], max_iter=200)
+        if not res.get("ok") or float(res.get("pos_error_m") or 9.0) > 0.003:
+            shadow.set_arm(q_now)
+            shadow.forward()
+            out["reason"] = "ladder_ik_failed"
+            out["failed_z"] = round(float(z), 6)
+            out["ik"] = {k: res.get(k) for k in ("ok", "pos_error_m", "rot_error_rad")}
+            return out
+        nodes.append(np.asarray(res["q"], dtype=np.float64).reshape(7))
+    shadow.set_arm(q_now)
+    shadow.forward()
+    out["nodes"] = len(nodes)
+    collision = env.collision_model(grasp_body="akita_black_bowl_1_main", clearance=0.002)
+    dense: list[np.ndarray] = []
+    for a, b in zip(nodes[:-1], nodes[1:]):
+        piece = densify(a, b)
+        dense.extend(piece if not dense else piece[1:])
+    # The transit is checked in the corridor; only the declared terminal zone
+    # (the last few millimetres onto the grasp pose) is left to the per-step
+    # contact probe, exactly as ``plan_to_pose`` leaves its terminal zone to the
+    # contact policy.  The start node is waived because it is the posture a
+    # preceding geometric move left behind - the same waiver the carry uses.
+    tail_n = 2 if len(dense) > 3 else 0
+    transit = dense[:len(dense) - tail_n] if tail_n else dense
+    tail_len = (float(np.linalg.norm(np.asarray(dense[-1]) - np.asarray(dense[-tail_n - 1])))
+                if tail_n else 0.0)
+    # ... but the zone has to stay a zone: an unresolved centimetre is not a
+    # grasp pose, it is a corridor that stretches into the object.
+    tcp_tail = []
+    for q in dense[-tail_n - 1:] if tail_n else dense[-1:]:
+        shadow.set_arm(q)
+        shadow.forward()
+        tcp_tail.append(np.asarray(env.tcp_pose()[0], dtype=np.float64).reshape(3))
+    shadow.set_arm(q_now)
+    shadow.forward()
+    tail_span = (float(np.linalg.norm(tcp_tail[-1] - tcp_tail[0])) if len(tcp_tail) > 1 else 0.0)
+    check = collision.check_path(transit, policy=None, start_waived=True)
+    out["corridor"] = {"ok": bool(check.get("ok")),
+                       "min_clearance_m": check.get("min_clearance_m"),
+                       "first_bad_index": check.get("first_bad_index"),
+                       "n_points": len(transit),
+                       "start_waived": True,
+                       "terminal_zone_points": tail_n,
+                       "terminal_zone_tcp_m": round(tail_span, 6),
+                       "terminal_zone_limit_m": float(TERMINAL_ZONE_LADDER_M)}
+    if not check.get("ok"):
+        out["reason"] = "ladder_corridor_refused"
+        return out
+    if tail_span > float(TERMINAL_ZONE_LADDER_M):
+        out["reason"] = "ladder_terminal_zone_too_long"
+        return out
+
+    def _abort(row):
+        why = abort_if_drift(row)
+        if why:
+            out["aborted"] = why
+            return why
+        hit = probe(env)
+        if hit:
+            out["contact"] = {**hit, "phase": "descend_joint"}
+            return "descend_finger_bowl_contact"
+        return None
+
+    run = execute_joint_path(
+        env, dense, gripper=0.0, max_steps=int(max_steps),
+        tcp_tol_m=TOL_VERTICAL_M, rot_tol_rad=ALIGN_ROT_TOL_RAD,
+        log=record("descend_joint"), abort_fn=_abort)
+    out["steps"] = int(run.get("steps") or 0)
+    out["execute"] = {k: run.get(k) for k in ("ok", "reason")}
+    out["final_tcp"] = _r(np.asarray(env.tcp_pose()[0], dtype=np.float64).reshape(3))
+    out["ok"] = bool(run.get("ok")) and not out["aborted"]
+    return out
 
 
 def execute_pinch(env, *, require_cheese: bool, rest_z: float,
